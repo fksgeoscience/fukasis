@@ -24,6 +24,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Build;
+import android.os.SystemClock;
 import android.util.Size;
 import android.view.Surface;
 import android.view.TextureView;
@@ -51,6 +52,7 @@ import java.io.FileInputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
+import java.util.Locale;
 import android.graphics.drawable.Drawable;
 import android.util.TypedValue;
 import androidx.core.content.ContextCompat;
@@ -212,6 +214,8 @@ public class Cam {
 
     public void closeCam() {
         Log.v("a", "closeCam()");
+        // 連射中に画面を離れたら、そこまでで打ち切る (撮れた分と記録は残す)
+        abortBurst("interrupted (camera closed)");
         if (capSession != null) {
             capSession.close();
             capSession = null;
@@ -594,6 +598,10 @@ public void startCaptureSession(long expo, int iso, float fd, int qty, String na
         @Override
         public void onImageAvailable(ImageReader reader) { // ?キャプチャ？
             Log.v("a", "img available");
+            if (burstActive) {
+                onBurstImageAvailable(reader);
+                return;
+            }
             Image img = null;
 
             img = reader.acquireNextImage();
@@ -640,6 +648,445 @@ public void startCaptureSession(long expo, int iso, float fd, int qty, String na
 
         }
     };
+
+    // ===================== 連射撮影 (黒点推定用) =====================
+    // シーケンス撮影 (重ねて 1 枚にする) とは別のモード。1 枚ずつ imgs/<name>_001/ ... に保存し、
+    // 露出・ISO・fd は開始時の値で全フレーム固定する。決まりごとは BurstPlan を参照。
+
+    public interface BurstListener {
+        void onBurstFinished();
+    }
+
+    private final Object burstLock = new Object();
+    private volatile boolean burstActive = false;
+    private boolean burstStopRequested = false;
+    private boolean burstInFlight = false;
+    private String burstBase;
+    private int burstTarget;
+    private long burstIntervalNs;
+    private boolean burstSaveDng;
+    private long burstExpoNs;
+    private int burstIso;
+    private float burstFd;
+    private Instant burstT0Wall;
+    private long burstT0Ns;
+    private boolean burstRealtimeClock;
+    private long burstLastRequestNs;
+    private int burstCount; // 保存できた枚数
+    private int burstFailures; // 続けて失敗した回数
+    private long burstPrevStartNs;
+    private double burstLastDtS;
+    private long burstFirstExpo;
+    private int burstFirstIso;
+    private float burstFirstFd;
+    private boolean burstConditionsChanged;
+    private Image burstPendingImage;
+    private TotalCaptureResult burstPendingResult;
+    private OutputStream burstLog;
+    private CaptureRequest burstRequest;
+    private TextView burstIndicator;
+    private BurstListener burstListener;
+    private final Runnable burstNext = this::burstCaptureNext;
+
+    public boolean isBurstActive() {
+        return burstActive;
+    }
+
+    /**
+     * 連射を始める。t0Wall / t0ElapsedNs / t0MonoNs は開始ボタンを押した瞬間に取った時刻 (t=0)。
+     * 始められなければ理由を、始めたら null を返す。
+     */
+    public String startBurst(String base, double intervalS, int frames, long expoNs, int iso, float fd, int zoom,
+            boolean saveDng, Instant t0Wall, long t0ElapsedNs, long t0MonoNs, TextView indicator,
+            BurstListener listener) {
+        String err = BurstPlan.validate(base, intervalS, frames, expoNs);
+        if (err != null)
+            return err;
+        if (camDev == null || capSession == null || backgroundHandler == null || rawImgReader == null)
+            return "Camera is not ready.";
+        synchronized (burstLock) {
+            if (burstActive)
+                return "Burst is already running.";
+
+            ContentResolver resolver = activity.getContentResolver();
+            if (fileExists(resolver, BurstPlan.LOG_DIR, base + ".csv")
+                    || fileExists(resolver, BurstPlan.frameDir(base, 1), "metadata.csv")) {
+                return "The name \"" + base + "\" is already used. Please choose another name.";
+            }
+
+            // センサーのタイムスタンプと同じ時計を t=0 の基準にする
+            Integer src = camCharacteristics.get(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE);
+            burstRealtimeClock = src != null && src == CameraMetadata.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME;
+            burstT0Ns = burstRealtimeClock ? t0ElapsedNs : t0MonoNs;
+            burstT0Wall = t0Wall;
+
+            try {
+                // 全条件固定: 3A は使わず、開始時の値を 1 つのリクエストに焼き込んで全フレームで使い回す
+                CaptureRequest.Builder b = camDev.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
+                b.addTarget(rawImgReader.getSurface());
+                b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF);
+                b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, expoNs);
+                b.set(CaptureRequest.SENSOR_SENSITIVITY, iso);
+                b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF);
+                b.set(CaptureRequest.LENS_FOCUS_DISTANCE, fd);
+                b.set(CaptureRequest.CONTROL_AWB_LOCK, true);
+                b.set(CaptureRequest.BLACK_LEVEL_LOCK, true);
+                b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                        CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF);
+                b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                        CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF);
+                burstRequest = b.build();
+            } catch (CameraAccessException | IllegalStateException e) {
+                e.printStackTrace();
+                return "Could not prepare the burst: " + e.getMessage();
+            }
+
+            try {
+                ContentValues values = new ContentValues();
+                Uri uri = getUri(activity, BurstPlan.LOG_DIR, base + ".csv", "text/csv", resolver, values);
+                if (uri == null)
+                    return "Could not create the burst log.";
+                burstLog = resolver.openOutputStream(uri, "wt");
+                String source = burstRealtimeClock ? "REALTIME" : "UNKNOWN(monotonic)";
+                burstLog.write(BurstPlan.logPreamble(base, t0Wall, intervalS, frames, iso, fd, expoNs, zoom, source)
+                        .getBytes("UTF-8"));
+                burstLog.flush();
+            } catch (IOException e) {
+                e.printStackTrace();
+                closeBurstLog();
+                return "Could not create the burst log: " + e.getMessage();
+            }
+
+            burstBase = base;
+            burstTarget = frames;
+            burstIntervalNs = (long) Math.round(intervalS * 1e9);
+            burstSaveDng = saveDng;
+            burstExpoNs = expoNs;
+            burstIso = iso;
+            burstFd = fd;
+            burstCount = 0;
+            burstFailures = 0;
+            burstPrevStartNs = -1;
+            burstLastDtS = Double.NaN;
+            burstConditionsChanged = false;
+            burstStopRequested = false;
+            burstInFlight = false;
+            burstPendingImage = null;
+            burstPendingResult = null;
+            burstIndicator = indicator;
+            burstListener = listener;
+            burstActive = true;
+            Log.d("a", String.format(Locale.ROOT, "burst start %s, interval %.2f s, %d frames, %d ns, ISO %d, fd %f",
+                    base, intervalS, frames, expoNs, iso, fd));
+        }
+        backgroundHandler.post(burstNext);
+        return null;
+    }
+
+    /** 手動停止。撮影中の 1 枚は保存してから止める */
+    public void stopBurst() {
+        Handler h = backgroundHandler;
+        if (h == null)
+            return;
+        h.post(() -> {
+            synchronized (burstLock) {
+                if (!burstActive)
+                    return;
+                burstStopRequested = true;
+                if (!burstInFlight) {
+                    h.removeCallbacks(burstNext);
+                    finishBurstLocked("stopped by user", false);
+                }
+            }
+        });
+    }
+
+    private void abortBurst(String reason) {
+        synchronized (burstLock) {
+            if (!burstActive)
+                return;
+            if (backgroundHandler != null)
+                backgroundHandler.removeCallbacks(burstNext);
+            finishBurstLocked(reason, true);
+        }
+    }
+
+    private long burstNowNs() {
+        return burstRealtimeClock ? SystemClock.elapsedRealtimeNanos() : System.nanoTime();
+    }
+
+    private void burstCaptureNext() {
+        synchronized (burstLock) {
+            if (!burstActive)
+                return;
+            if (burstStopRequested) {
+                finishBurstLocked("stopped by user", false);
+                return;
+            }
+            if (burstCount >= burstTarget) {
+                finishBurstLocked("completed", false);
+                return;
+            }
+            if (capSession == null) {
+                finishBurstLocked("camera closed", true);
+                return;
+            }
+            burstLastRequestNs = burstNowNs();
+            try {
+                capSession.capture(burstRequest, burstCallback, backgroundHandler);
+                burstInFlight = true;
+            } catch (CameraAccessException | IllegalStateException e) {
+                e.printStackTrace();
+                finishBurstLocked("capture error: " + e.getMessage(), true);
+                return;
+            }
+            postBurstStatus(StatusType.LOADING, "Burst capturing…");
+        }
+    }
+
+    private final CameraCaptureSession.CaptureCallback burstCallback = new CameraCaptureSession.CaptureCallback() {
+        @Override
+        public void onCaptureCompleted(@NonNull CameraCaptureSession session, @NonNull CaptureRequest request,
+                @NonNull TotalCaptureResult result) {
+            synchronized (burstLock) {
+                if (!burstActive)
+                    return;
+                burstPendingResult = result;
+                tryProcessBurstLocked();
+            }
+        }
+
+        @Override
+        public void onCaptureFailed(@NonNull CameraCaptureSession session, @NonNull CaptureRequest request,
+                @NonNull CaptureFailure failure) {
+            synchronized (burstLock) {
+                if (!burstActive)
+                    return;
+                burstInFlight = false;
+                burstFailures++;
+                writeBurstLog("# capture failed (reason " + failure.getReason() + "), retrying\n");
+                if (burstFailures >= 5) {
+                    finishBurstLocked("too many capture failures", true);
+                } else {
+                    scheduleNextBurstLocked();
+                }
+            }
+        }
+    };
+
+    private void onBurstImageAvailable(ImageReader reader) {
+        Image img = reader.acquireNextImage();
+        if (img == null)
+            return;
+        synchronized (burstLock) {
+            if (!burstActive) {
+                img.close();
+                return;
+            }
+            if (burstPendingImage != null)
+                burstPendingImage.close();
+            burstPendingImage = img;
+            tryProcessBurstLocked();
+        }
+    }
+
+    // 画像と撮影結果の両方がそろったら保存する (届く順番は端末によって違う)
+    private void tryProcessBurstLocked() {
+        if (burstPendingImage == null || burstPendingResult == null)
+            return;
+        Image img = burstPendingImage;
+        TotalCaptureResult result = burstPendingResult;
+        burstPendingImage = null;
+        burstPendingResult = null;
+
+        Long ts = result.get(CaptureResult.SENSOR_TIMESTAMP);
+        if (ts != null && ts != img.getTimestamp()) {
+            Log.w("a", "burst: image/result timestamp mismatch " + img.getTimestamp() + " / " + ts);
+            writeBurstLog("# image/result mismatch, frame skipped\n");
+        } else {
+            try {
+                saveBurstFrameLocked(img, result);
+            } catch (Exception e) {
+                e.printStackTrace();
+                writeBurstLog("# frame " + (burstCount + 1) + " could not be saved: " + e + "\n");
+            }
+        }
+        img.close();
+        burstInFlight = false;
+
+        if (burstStopRequested) {
+            finishBurstLocked("stopped by user", false);
+        } else if (burstCount >= burstTarget) {
+            finishBurstLocked("completed", false);
+        } else {
+            scheduleNextBurstLocked();
+        }
+    }
+
+    // 前回の撮影を出した時刻 + 間隔を目標に次を出す。間に合っていなければすぐ出す
+    private void scheduleNextBurstLocked() {
+        if (backgroundHandler == null)
+            return;
+        long delayMs = BurstPlan.nextDelayMs(burstLastRequestNs, burstNowNs(), burstIntervalNs);
+        backgroundHandler.postDelayed(burstNext, delayMs);
+    }
+
+    private void saveBurstFrameLocked(Image img, TotalCaptureResult result) throws IOException {
+        int index = burstCount + 1;
+        String name = BurstPlan.frameName(burstBase, index);
+        String dir = BurstPlan.frameDir(burstBase, index);
+        long ts = img.getTimestamp(); // 露光開始
+
+        // 端末が実際に使った値 (固定できているかの確認用)
+        Long e = result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+        Integer s = result.get(CaptureResult.SENSOR_SENSITIVITY);
+        Float f = result.get(CaptureResult.LENS_FOCUS_DISTANCE);
+        long expoA = e != null ? e : burstExpoNs;
+        int isoA = s != null ? s : burstIso;
+        float fdA = f != null ? f : burstFd;
+        if (index == 1) {
+            burstFirstExpo = expoA;
+            burstFirstIso = isoA;
+            burstFirstFd = fdA;
+        }
+        boolean same = BurstPlan.sameConditions(burstFirstExpo, burstFirstIso, burstFirstFd, expoA, isoA, fdA);
+        if (!same)
+            burstConditionsChanged = true;
+
+        Instant start = BurstPlan.wallTime(burstT0Wall, burstT0Ns, ts);
+        double tStart = BurstPlan.secondsSinceStart(burstT0Ns, ts);
+        double dtPrev = burstPrevStartNs < 0 ? Double.NaN : (ts - burstPrevStartNs) / 1e9;
+
+        soundPool.play(shatterSound, 1.0f, 1.0f, 0, 0, 1);
+        ContentResolver resolver = activity.getContentResolver();
+
+        // 1 枚だけの「スタック」= その 1 枚そのもの。既存の 1 枚シーケンスと同じ stacked.tif / stacked.jpg になる
+        prepare(maxW, maxH);
+        Image.Plane plane = img.getPlanes()[0];
+        ByteBuffer buff = plane.getBuffer();
+        Log.d("a", accumulateImg(buff, plane.getRowStride(), buff.remaining()));
+
+        if (burstSaveDng)
+            saveDngAt(img, result, dir, "0.dng");
+
+        ContentValues valuesTiff = new ContentValues();
+        ContentValues valuesJpg = new ContentValues();
+        Uri uriTiff = getUri(activity, dir, "stacked.tif", "image/tiff", resolver, valuesTiff);
+        Uri uriJpg = getUri(activity, dir, "stacked.jpg", "image/jpeg", resolver, valuesJpg);
+        if (uriTiff == null || uriJpg == null)
+            throw new IOException("could not create stacked.tif / stacked.jpg");
+        try (ParcelFileDescriptor pfdTiff = resolver.openFileDescriptor(uriTiff, "wt");
+                ParcelFileDescriptor pfdJpg = resolver.openFileDescriptor(uriJpg, "wt")) {
+            if (pfdTiff == null || pfdJpg == null)
+                throw new IOException("could not open stacked.tif / stacked.jpg");
+            Log.d("a_saveImg", saveImg(pfdTiff.getFd(), pfdJpg.getFd()));
+        }
+
+        // metadata.csv の 1 行目 (CSV 化で 1 行目にそのまま写される)
+        ContentValues valuesCsv = new ContentValues();
+        Uri uriCsv = getUri(activity, dir, "metadata.csv", "text/csv", resolver, valuesCsv);
+        if (uriCsv == null)
+            throw new IOException("could not create metadata.csv");
+        try (OutputStream output = resolver.openOutputStream(uriCsv, "wt")) {
+            output.write(BurstPlan.metadataLine(name, start, burstIso, burstFd, burstExpoNs).getBytes("UTF-8"));
+        }
+
+        writeBurstLog(BurstPlan.logRow(index, name, start, tStart, dtPrev, expoA, isoA, fdA, same, ts));
+        burstPrevStartNs = ts;
+        burstLastDtS = dtPrev;
+        burstCount = index;
+        Log.d("a", "burst saved " + name + " t=" + tStart);
+        postBurstStatus(same ? StatusType.LOADING : StatusType.ERROR,
+                same ? "Burst capturing…" : "Burst capturing… WARNING: conditions changed!");
+    }
+
+    private void saveDngAt(Image img, TotalCaptureResult result, String dir, String fileName) throws IOException {
+        ContentResolver resolver = activity.getContentResolver();
+        ContentValues values = new ContentValues();
+        Uri uri = getUri(activity, dir, fileName, "image/x-adobe-dng", resolver, values);
+        if (uri == null)
+            throw new IOException("could not create " + fileName);
+        DngCreator dngCreator = new DngCreator(camCharacteristics, result);
+        try (OutputStream output = resolver.openOutputStream(uri, "wt")) {
+            dngCreator.writeImage(output, img);
+        } finally {
+            dngCreator.close();
+        }
+    }
+
+    private void finishBurstLocked(String reason, boolean isError) {
+        if (!burstActive)
+            return;
+        burstActive = false;
+        burstInFlight = false;
+        if (burstPendingImage != null) {
+            burstPendingImage.close();
+            burstPendingImage = null;
+        }
+        burstPendingResult = null;
+        writeBurstLog(String.format(Locale.ROOT, "# end: %s, %d of %d frames saved\n", reason, burstCount,
+                burstTarget));
+        if (burstConditionsChanged)
+            writeBurstLog("# WARNING: exposure/ISO/fd reported by the camera changed during the burst (see same_as_first)\n");
+        closeBurstLog();
+        soundPool.play(alarmSound, 1.0f, 1.0f, 0, 1, 1);
+
+        boolean warn = isError || burstConditionsChanged;
+        String head = burstConditionsChanged ? "Burst finished (WARNING: conditions changed!)"
+                : "Burst finished: " + reason;
+        postBurstStatus(warn ? StatusType.ERROR : StatusType.SUCCESS, head);
+        Log.d("a", "burst end: " + reason + " " + burstCount + "/" + burstTarget);
+
+        final BurstListener listener = burstListener;
+        final TextView ind = burstIndicator;
+        if (listener != null && ind != null) {
+            ind.post(listener::onBurstFinished);
+        }
+    }
+
+    private void postBurstStatus(StatusType type, String head) {
+        final TextView ind = burstIndicator;
+        if (ind == null)
+            return;
+        double tLast = burstPrevStartNs < 0 ? 0 : BurstPlan.secondsSinceStart(burstT0Ns, burstPrevStartNs);
+        String dt = Double.isNaN(burstLastDtS) ? "-" : String.format(Locale.ROOT, "%.2f", burstLastDtS);
+        final String message = String.format(Locale.ROOT,
+                "%s\nBurst: %s_###, %d/%d saved, t=%.1f s\nInterval: %s s (target %.1f s)\nExposure: %s ms, ISO: %d, Focus: %f",
+                head, burstBase, burstCount, burstTarget, tLast, dt, burstIntervalNs / 1e9,
+                BurstPlan.exposureMs(burstExpoNs), burstIso, burstFd);
+        ind.post(() -> setStatus(type, message, captureStatusIcon, ind));
+    }
+
+    private void writeBurstLog(String text) {
+        if (burstLog == null)
+            return;
+        try {
+            burstLog.write(text.getBytes("UTF-8"));
+            burstLog.flush();
+        } catch (IOException e) {
+            e.printStackTrace();
+        }
+    }
+
+    private void closeBurstLog() {
+        if (burstLog == null)
+            return;
+        try {
+            burstLog.close();
+        } catch (IOException e) {
+            e.printStackTrace();
+        }
+        burstLog = null;
+    }
+
+    private static boolean fileExists(ContentResolver resolver, String path, String name) {
+        String selection = MediaStore.MediaColumns.DISPLAY_NAME + "=? AND " + MediaStore.MediaColumns.RELATIVE_PATH
+                + "=?";
+        try (Cursor cursor = resolver.query(MediaStore.Files.getContentUri("external"),
+                new String[] { MediaStore.MediaColumns._ID }, selection, new String[] { name, path }, null)) {
+            return cursor != null && cursor.moveToFirst();
+        }
+    }
 
     private void saveDNG(Image img, TotalCaptureResult result) {
         ContentValues values = new ContentValues();

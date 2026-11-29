@@ -14,6 +14,7 @@ import android.media.SoundPool;
 import android.net.Uri;
 import android.util.Log;
 import android.os.Bundle;
+import android.os.SystemClock;
 import android.util.Size;
 import android.view.Surface;
 import android.view.TextureView;
@@ -44,6 +45,7 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.time.Instant;
 import java.util.Arrays;
 
 public class CapActivity extends AppCompatActivity {
@@ -147,6 +149,9 @@ if (isLine) {
         });
         capBtn.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
+                if (cam.isBurstActive()) {
+                    return;
+                }
                 if(nameText.getText().toString().isEmpty()){
                     String message = "Please enter a name for the capture sequence.";
                     Cam.setStatus(Cam.StatusType.ERROR, message, captureStatusIcon, indicator);
@@ -162,6 +167,45 @@ if (isLine) {
                 capBtn.setAlpha(0.5f);
                 capBtn.setEnabled(false);
 
+            }
+        });
+        // 連射 (黒点用)。シーケンス撮影とは別で、1 枚ずつ保存し、条件は開始時の値で固定
+        Button burstBtn = binding.burstBtn;
+        burstBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                if (cam.isBurstActive()) {
+                    cam.stopBurst();
+                    burstBtn.setText("STOPPING…");
+                    burstBtn.setEnabled(false);
+                    return;
+                }
+                // t=0 は押した瞬間
+                Instant t0Wall = Instant.now();
+                long t0Elapsed = SystemClock.elapsedRealtimeNanos();
+                long t0Mono = System.nanoTime();
+
+                if (!capBtn.isEnabled()) {
+                    Cam.setStatus(Cam.StatusType.ERROR, "Sequence capture is running.", captureStatusIcon, indicator);
+                    return;
+                }
+                int qty;
+                double interval;
+                try {
+                    qty = Integer.parseInt(qtyText.getText().toString().trim());
+                    interval = Double.parseDouble(binding.burstIntervalText.getText().toString().trim());
+                } catch (NumberFormatException e) {
+                    Cam.setStatus(Cam.StatusType.ERROR, "Please enter numbers for quantity and burst interval.",
+                            captureStatusIcon, indicator);
+                    return;
+                }
+                String err = cam.startBurst(nameText.getText().toString().trim(), interval, qty, expo, iso, fd, zoom,
+                        binding.burstDngSwitch.isChecked(), t0Wall, t0Elapsed, t0Mono, indicator,
+                        () -> setBurstRunning(false));
+                if (err != null) {
+                    Cam.setStatus(Cam.StatusType.ERROR, err, captureStatusIcon, indicator);
+                    return;
+                }
+                setBurstRunning(true);
             }
         });
         zoomFF.setOnClickListener(new View.OnClickListener() {
@@ -417,6 +461,28 @@ if (isLine) {
         // request camera permission
         //
 
+    }
+
+    // 連射中は露出・ISO・fd・ズームなどを触れないようにする (全フレーム同じ条件にするため)
+    private void setBurstRunning(boolean running) {
+        boolean on = !running;
+        binding.focusBar.setEnabled(on && !isFocusLocked);
+        binding.isoBar.setEnabled(on && !isIsoLocked);
+        binding.expoBar.setEnabled(on && !isExpoLocked);
+        binding.focusLock.setEnabled(on);
+        binding.isoLock.setEnabled(on);
+        binding.expoLock.setEnabled(on);
+        binding.expoSwitch.setEnabled(on);
+        binding.zoomFF.setEnabled(on);
+        binding.zoomFP.setEnabled(on);
+        binding.nameText.setEnabled(on);
+        binding.qtyText.setEnabled(on);
+        binding.burstIntervalText.setEnabled(on);
+        binding.burstDngSwitch.setEnabled(on);
+        binding.cap.setEnabled(on);
+        binding.cap.setAlpha(on ? 1.0f : 0.5f);
+        binding.burstBtn.setEnabled(true);
+        binding.burstBtn.setText(running ? "STOP BURST" : "BURST");
     }
 
     @Override
