@@ -61,6 +61,7 @@ import androidx.core.content.ContextCompat;
 import android.widget.ImageView;
 import androidx.swiperefreshlayout.widget.CircularProgressDrawable;
 import android.graphics.Color;
+import android.graphics.Bitmap;
 
 public class Cam {
 
@@ -131,6 +132,30 @@ public class Cam {
     private AutoExposureListener meteringListener;
     private int meteringIso;
     private float meteringFd;
+
+    // 自前のオートフォーカス (fd を粗→細の 2 段階でスイープし, プレビューの輝線が一番シャープな fd を探す).
+    // 撮影はせず, プレビューのまま LENS_FOCUS_DISTANCE だけを変える. 結果は UI スレッドで届く
+    public interface AutoFocusListener {
+        // 次の位置 (fd バーの目盛り) を測り始めた. done 個目 / total 個中
+        void onAutoFocusStep(int position, int done, int total);
+
+        // 終わった. best が null なら失敗か中断 (fd は始める前の値に戻してある)
+        void onAutoFocusFinished(Integer best);
+    }
+
+    // レンズが止まったと報告されたフレームを何枚待ってからプレビューを取り込むか
+    // (1 枚目は露光の途中でレンズが動いていたかもしれないので 2 枚)
+    private static final int FOCUS_STABLE_FRAMES = 2;
+    // 1 つの位置で待つ上限 (これに露光時間の 3 倍を足す). 過ぎたらそのまま取り込む
+    private static final long FOCUS_STEP_TIMEOUT_MS = 2000;
+
+    private volatile AutoFocus focusing; // 測っていないときは null
+    private volatile boolean focusCancelled = false;
+    private AutoFocusListener focusListener;
+    private Float focusStartFd; // 始める前の fd (失敗・中断のときに戻す)
+    private int focusTag = 0; // 今の位置のプレビュー要求に付ける目印
+    private int focusStableFrames = 0;
+    private boolean focusGrabbing = false;
 
     // constructor
     public Cam(Activity activity, String camId, SoundPool soundPool, int alarmSound, int shatterSound) {
@@ -304,6 +329,15 @@ public class Cam {
                 listener.onAutoExposureFinished(null, 0, 0);
             }
         }
+        if (focusing != null) {
+            // オートフォーカスの途中で画面を離れたら中断扱い (プレビューはこの後閉じるので戻さない)
+            final AutoFocusListener listener = focusListener;
+            focusing = null;
+            focusListener = null;
+            if (listener != null) {
+                listener.onAutoFocusFinished(null);
+            }
+        }
         checkOnly = false;
         synchronized (this) {
             if (pendingImage != null) {
@@ -453,9 +487,10 @@ public class Cam {
             setZoomCrop(zoom);
         }
 
-        // preview
+        // preview (オートフォーカス中はレンズが止まったかを見続ける)
         try {
-            capSession.setRepeatingRequest(capRequestBuilder.build(), null, backgroundHandler);
+            capSession.setRepeatingRequest(capRequestBuilder.build(), focusing != null ? focusCallback : null,
+                    backgroundHandler);
         } catch (CameraAccessException e) {
             e.printStackTrace();
         }
@@ -463,7 +498,8 @@ public class Cam {
 
     // 撮影を開始できたら true. カメラの準備ができていなければ false
     public boolean startCaptureSession(long expo, int iso, float fd, int qty, String name, TextView indicator) {
-        if (camDev == null || capSession == null || rawImgReader == null || isCapturing || checkOnly)
+        if (camDev == null || capSession == null || rawImgReader == null || isCapturing || checkOnly
+                || focusing != null)
             return false;
 
         try {
@@ -702,7 +738,8 @@ public class Cam {
     // 白飛びチェック: 今の設定で 1 枚だけ試し撮りし, 一次光領域の RAW 値を調べる (保存はしない)。
     // 試し撮りを始められたら true
     public boolean startSaturationCheck(long expo, int iso, float fd, TextView indicator) {
-        if (camDev == null || capSession == null || rawImgReader == null || isCapturing || checkOnly) {
+        if (camDev == null || capSession == null || rawImgReader == null || isCapturing || checkOnly
+                || focusing != null) {
             return false;
         }
         this.indicator = indicator;
@@ -733,7 +770,7 @@ public class Cam {
     public boolean startAutoExposure(long startNs, long minNs, long maxNs, int iso, float fd,
             AutoExposureListener listener) {
         if (camDev == null || capSession == null || rawImgReader == null || isCapturing || checkOnly
-                || whiteLevel <= 0) {
+                || focusing != null || whiteLevel <= 0) {
             return false;
         }
         try {
@@ -829,6 +866,163 @@ public class Cam {
             }
             enableButton(R.id.cap);
             enableButton(R.id.sat_check);
+        });
+    }
+
+    // オートフォーカス: fd バーの目盛り min - max (1 目盛り = fd 0.01) を粗→細でスイープする.
+    // 撮影・試し撮り・自動露出の最中は始めない. 始められたら true
+    public boolean startAutoFocus(int min, int max, AutoFocusListener listener) {
+        if (camDev == null || capSession == null || capRequestBuilder == null || isCapturing || checkOnly
+                || metering != null || focusing != null || backgroundHandler == null) {
+            return false;
+        }
+        final AutoFocus af = new AutoFocus(min, max);
+        focusStartFd = capRequestBuilder.get(CaptureRequest.LENS_FOCUS_DISTANCE);
+        focusCancelled = false;
+        focusListener = listener;
+        focusing = af;
+        backgroundHandler.post(() -> moveFocus(af));
+        return true;
+    }
+
+    // オートフォーカスをやめる. fd は始める前の値に戻る
+    public void cancelAutoFocus() {
+        focusCancelled = true;
+        final AutoFocus af = focusing;
+        final Handler handler = backgroundHandler;
+        if (af != null && handler != null) {
+            handler.post(() -> {
+                if (focusing == af && !focusGrabbing) {
+                    finishFocus(af);
+                }
+            });
+        }
+    }
+
+    public boolean isAutoFocusing() {
+        return focusing != null;
+    }
+
+    // af.current() の位置にレンズを動かし, 止まるのを待つ (backgroundHandler の上で呼ぶ)
+    private void moveFocus(final AutoFocus af) {
+        if (focusing != af) {
+            return;
+        }
+        if (focusCancelled || capSession == null) {
+            finishFocus(af);
+            return;
+        }
+        final int position = af.current();
+        final int tag = ++focusTag;
+        focusStableFrames = 0;
+        focusGrabbing = false;
+        try {
+            capRequestBuilder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF);
+            capRequestBuilder.set(CaptureRequest.LENS_FOCUS_DISTANCE, position / 100.0f);
+            capRequestBuilder.setTag(tag);
+            capSession.setRepeatingRequest(capRequestBuilder.build(), focusCallback, backgroundHandler);
+        } catch (CameraAccessException | IllegalStateException e) {
+            e.printStackTrace();
+            finishFocus(af);
+            return;
+        }
+        final AutoFocusListener listener = focusListener;
+        final int done = af.measured() + 1;
+        final int total = af.total();
+        if (listener != null) {
+            activity.runOnUiThread(() -> listener.onAutoFocusStep(position, done, total));
+        }
+        // フレームが届かない (露光がとても長いなど) ときの逃げ道
+        Long expoNs = capRequestBuilder.get(CaptureRequest.SENSOR_EXPOSURE_TIME);
+        long timeoutMs = FOCUS_STEP_TIMEOUT_MS + (expoNs != null ? 3 * expoNs / 1000000L : 0);
+        backgroundHandler.postDelayed(() -> {
+            if (focusing == af && focusTag == tag && !focusGrabbing) {
+                grabFocusFrame(af, tag);
+            }
+        }, timeoutMs);
+    }
+
+    private final CameraCaptureSession.CaptureCallback focusCallback = new CameraCaptureSession.CaptureCallback() {
+        @Override
+        public void onCaptureCompleted(@NonNull CameraCaptureSession session, @NonNull CaptureRequest request,
+                @NonNull TotalCaptureResult result) {
+            final AutoFocus af = focusing;
+            Object tag = request.getTag();
+            if (af == null || focusGrabbing || !(tag instanceof Integer) || (Integer) tag != focusTag) {
+                return;
+            }
+            Integer lensState = result.get(CaptureResult.LENS_STATE);
+            if (lensState != null && lensState != CaptureResult.LENS_STATE_STATIONARY) {
+                focusStableFrames = 0;
+                return;
+            }
+            focusStableFrames++;
+            if (focusStableFrames >= FOCUS_STABLE_FRAMES) {
+                grabFocusFrame(af, focusTag);
+            }
+        }
+    };
+
+    // 今のプレビュー (tv1) を取り込んで評価値を計算し, 次の位置へ進む
+    private void grabFocusFrame(final AutoFocus af, final int tag) {
+        focusGrabbing = true;
+        activity.runOnUiThread(() -> {
+            Bitmap bmp = (focusing == af && tv1 != null && tv1.isAvailable()) ? tv1.getBitmap() : null;
+            final int w = bmp != null ? bmp.getWidth() : 0;
+            final int h = bmp != null ? bmp.getHeight() : 0;
+            final int[] pixels = bmp != null ? new int[w * h] : null;
+            if (bmp != null) {
+                bmp.getPixels(pixels, 0, w, 0, 0, w, h);
+                bmp.recycle();
+            }
+            Handler handler = backgroundHandler;
+            if (handler == null) {
+                return;
+            }
+            handler.post(() -> {
+                if (focusing != af || focusTag != tag) {
+                    return;
+                }
+                if (focusCancelled) {
+                    finishFocus(af);
+                    return;
+                }
+                double score = pixels != null ? AutoFocus.sharpness(pixels, w, h) : Double.NaN;
+                Log.d("a", String.format(Locale.US, "autofocus fd=%.2f score=%.6f", af.current() / 100.0f, score));
+                if (af.feed(score)) {
+                    moveFocus(af);
+                } else {
+                    finishFocus(af);
+                }
+            });
+        });
+    }
+
+    // オートフォーカスの後始末. 答えが出たらその fd, 出なければ始める前の fd でプレビューを続ける
+    private void finishFocus(final AutoFocus af) {
+        final AutoFocusListener listener = focusListener;
+        final Integer best = (!focusCancelled && af.isDone()) ? af.best() : null;
+        focusing = null;
+        focusListener = null;
+        focusGrabbing = false;
+        focusTag++;
+        try {
+            if (capSession != null && capRequestBuilder != null) {
+                capRequestBuilder.setTag(null);
+                if (best != null) {
+                    capRequestBuilder.set(CaptureRequest.LENS_FOCUS_DISTANCE, best / 100.0f);
+                } else if (focusStartFd != null) {
+                    capRequestBuilder.set(CaptureRequest.LENS_FOCUS_DISTANCE, focusStartFd);
+                }
+                capSession.setRepeatingRequest(capRequestBuilder.build(), null, backgroundHandler);
+            }
+        } catch (CameraAccessException | IllegalStateException e) {
+            e.printStackTrace();
+        }
+        activity.runOnUiThread(() -> {
+            if (listener != null) {
+                listener.onAutoFocusFinished(best);
+            }
         });
     }
 

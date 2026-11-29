@@ -20,6 +20,8 @@ import android.view.TextureView;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.Button;
+import android.widget.CompoundButton;
+import java.util.Locale;
 import android.widget.EditText;
 import android.widget.SeekBar;
 import android.widget.TextView;
@@ -64,6 +66,7 @@ public class CapActivity extends AppCompatActivity {
     private boolean isFocusLocked = false;
     private boolean isIsoLocked = false;
     private boolean isLineLocked = false;
+    private boolean ignoreFocusSwitch = false; // プログラムからスイッチを戻すときは反応しない
 
     private TextureView tv1;
     private TextureView tv2;
@@ -231,16 +234,42 @@ if (isLine) {
                 isFocusLocked = !isFocusLocked;
 
                 if (isFocusLocked) {
+                    // ロックしたらオートフォーカスも止める (fd は始める前の値に戻る)
+                    if (cam.isAutoFocusing()) {
+                        cam.cancelAutoFocus();
+                    }
                     focusBar.setEnabled(false);
                     focusLock.setImageResource(R.drawable.ic_lock);
                     focusLock.setAlpha(0.5f);
                     Toast.makeText(CapActivity.this, R.string.toast_focus_locked, Toast.LENGTH_SHORT).show();
                 } else {
-                    focusBar.setEnabled(true);
+                    focusBar.setEnabled(!cam.isAutoFocusing());
                     focusLock.setImageResource(R.drawable.ic_unlock);
                     focusLock.setAlpha(1.0f);
                     Toast.makeText(CapActivity.this, R.string.toast_focus_unlocked, Toast.LENGTH_SHORT).show();
                 }
+                binding.focusAuto.setEnabled(!isFocusLocked);
+            }
+        });
+
+        // オートフォーカス: オンにしたときだけ fd を粗→細でスイープして合わせる. 終わるとオフに戻る.
+        // オフにすると中断 (fd は始める前の値に戻る). フォーカスバーのロック中は使えない
+        binding.focusAuto.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton button, boolean checked) {
+                if (ignoreFocusSwitch) {
+                    return;
+                }
+                if (!checked) {
+                    cam.cancelAutoFocus();
+                    return;
+                }
+                if (isFocusLocked) {
+                    Toast.makeText(CapActivity.this, R.string.toast_auto_focus_locked, Toast.LENGTH_SHORT).show();
+                    setFocusSwitch(false);
+                    return;
+                }
+                startAutoFocus();
             }
         });
 
@@ -408,6 +437,61 @@ if (isLine) {
                     CAMERA_PERMISSION_REQUEST_CODE);
         }
 
+    }
+
+    private void startAutoFocus() {
+        SeekBar focusBar = binding.focusBar;
+        boolean started = cam.startAutoFocus(focusBar.getMin(), focusBar.getMax(), new Cam.AutoFocusListener() {
+            @Override
+            public void onAutoFocusStep(int position, int done, int total) {
+                Cam.setStatus(Cam.StatusType.LOADING,
+                        getString(R.string.status_auto_focus_measuring, formatFd(position), done, total),
+                        captureStatusIcon, indicator);
+            }
+
+            @Override
+            public void onAutoFocusFinished(Integer best) {
+                setFocusSwitch(false);
+                binding.focusBar.setEnabled(!isFocusLocked);
+                setCaptureButtonsEnabled(!cam.isCapturing());
+                if (best == null) {
+                    Cam.setStatus(Cam.StatusType.ERROR, getString(R.string.status_auto_focus_failed),
+                            captureStatusIcon, indicator);
+                    return;
+                }
+                // fd バーにも反映する (onProgressChanged で fd とプレビューもそろう)
+                binding.focusBar.setProgress(best);
+                fd = best / 100.0f;
+                binding.focusTxt.setText(getString(R.string.focus_format, String.valueOf(fd)));
+                Cam.setStatus(Cam.StatusType.SUCCESS, getString(R.string.status_auto_focus_ok, formatFd(best)),
+                        captureStatusIcon, indicator);
+            }
+        });
+        if (!started) {
+            Toast.makeText(this, R.string.error_auto_focus_busy, Toast.LENGTH_LONG).show();
+            setFocusSwitch(false);
+            return;
+        }
+        // 測っている間は手で fd を動かさせず, 撮影も始めさせない
+        focusBar.setEnabled(false);
+        setCaptureButtonsEnabled(false);
+    }
+
+    private static String formatFd(int position) {
+        return String.format(Locale.US, "%.2f", position / 100.0f);
+    }
+
+    private void setFocusSwitch(boolean checked) {
+        ignoreFocusSwitch = true;
+        binding.focusAuto.setChecked(checked);
+        ignoreFocusSwitch = false;
+    }
+
+    private void setCaptureButtonsEnabled(boolean enabled) {
+        binding.cap.setAlpha(enabled ? 1.0f : 0.5f);
+        binding.cap.setEnabled(enabled);
+        binding.satCheck.setAlpha(enabled ? 1.0f : 0.5f);
+        binding.satCheck.setEnabled(enabled);
     }
 
     // ズームを切り替える (0:noZoom 1:focusing 2:pointing).

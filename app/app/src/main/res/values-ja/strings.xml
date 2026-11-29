@@ -53,6 +53,12 @@
     <string name="switch_line">スリット線の表示切替</string>
     <string name="toast_focus_locked">フォーカスバー: ロック</string>
     <string name="toast_focus_unlocked">フォーカスバー: ロック解除</string>
+    <string name="focus_auto">オートフォーカス</string>
+    <string name="status_auto_focus_measuring">オートフォーカス: fd %1$s を測定中 (%2$d/%3$d)</string>
+    <string name="status_auto_focus_ok">オートフォーカス完了: fd = %1$s</string>
+    <string name="status_auto_focus_failed">オートフォーカスに失敗したか, 中断しました. fd は元のままです.</string>
+    <string name="error_auto_focus_busy">今はオートフォーカスを始められません (カメラの準備中, または撮影・測定中).</string>
+    <string name="toast_auto_focus_locked">フォーカスバーがロックされています. オートフォーカスを使うにはロックを外してください.</string>
     <string name="error_enter_sequence_name">観測名を入力してください。</string>
     <string name="status_capturing">撮像中…\n観測名: %1$s\n露光時間: %2$d ms, ISO: %3$d, フォーカス: %4$f\n%5$d/%6$d 枚完了</string>
     <string name="status_capture_completed">撮像が完了しました！\n観測名: %1$s\n露光時間: %2$d ms, ISO: %3$d, フォーカス: %4$f\n%5$d/%6$d 枚完了</string>

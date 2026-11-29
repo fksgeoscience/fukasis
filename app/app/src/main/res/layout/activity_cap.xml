@@ -94,6 +94,17 @@
         android:src="@drawable/ic_unlock" />
 
 </LinearLayout>
+
+            <!-- オンにすると, fd を粗→細でスイープして輝線が一番シャープな位置に合わせる (終わるとオフに戻る).
+                 fd バーがロックされているときは使えない -->
+            <Switch
+                android:id="@+id/focus_auto"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:minHeight="48dp"
+                android:checked="false"
+                android:text="@string/focus_auto" />
+
             <TextView
                 android:id="@+id/iso_txt"
                 android:layout_width="wrap_content"
