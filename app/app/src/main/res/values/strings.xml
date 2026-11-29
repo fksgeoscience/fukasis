@@ -102,6 +102,12 @@
     <string name="switch_line">SWITCH LINE</string>
     <string name="toast_focus_locked">Focus bar : Locked</string>
     <string name="toast_focus_unlocked">Focus bar : Unlocked</string>
+    <string name="focus_auto">Auto focus</string>
+    <string name="status_auto_focus_measuring">Auto focus: measuring fd %1$s (%2$d/%3$d)</string>
+    <string name="status_auto_focus_ok">Auto focus done: fd = %1$s</string>
+    <string name="status_auto_focus_failed">Auto focus failed or was cancelled. Focus was not changed.</string>
+    <string name="error_auto_focus_busy">Auto focus cannot start now (camera not ready, or capturing / measuring).</string>
+    <string name="toast_auto_focus_locked">Focus bar is locked. Unlock it to use auto focus.</string>
     <string name="error_enter_sequence_name">Please enter a name for the capture sequence.</string>
     <string name="status_capturing">Capturing…\nSequence: %1$s\nExposure: %2$d ms, ISO: %3$d, Focus: %4$f\n%5$d/%6$d done</string>
     <string name="status_capture_completed">Capture sequence completed!\nSequence: %1$s\nExposure: %2$d ms, ISO: %3$d, Focus: %4$f\n%5$d/%6$d done</string>
