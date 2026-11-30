@@ -21,12 +21,12 @@ import android.view.TextureView;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.Button;
+import android.widget.CompoundButton;
+import java.util.Locale;
 import android.widget.EditText;
 import android.widget.SeekBar;
 import android.widget.TextView;
-import android.widget.Switch;
 import android.widget.FrameLayout;
-import android.widget.CompoundButton;
 import android.widget.Toast;
 
 import com.example.ssa.databinding.ActivityCapBinding;
@@ -64,12 +64,11 @@ public class CapActivity extends AppCompatActivity {
     private int iso = 3200; // iso
     private float fd = 1; // m?
     private int zoom = 0; // 0:noZoom 1:focusing 2:pointing
-    private boolean isLongExpo = false;
     private boolean isLine = true;
     private boolean isFocusLocked = false;
     private boolean isIsoLocked = false;
-    private boolean isExpoLocked = false;
     private boolean isLineLocked = false;
+    private boolean ignoreFocusSwitch = false; // プログラムからスイッチを戻すときは反応しない
 
     private TextureView tv1;
     private TextureView tv2;
@@ -84,11 +83,17 @@ public class CapActivity extends AppCompatActivity {
     private ActivityCapBinding binding;
 
     private Cam cam;
+    private ExposureControls exposureControls;
 
-    public void onRequestPermissionResult(int requestCode, String[] permissions, int[] grantResults) {
-        // super.onRequestPermissionResult(requestCode, permissions, grantResults);
-        if (requestCode == 100 && grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-            cam.setupCam();
+    @Override
+    public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions, @NonNull int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode != CAMERA_PERMISSION_REQUEST_CODE) {
+            return;
+        }
+        // 許可された場合は, この後の onResume でカメラを開く
+        if (grantResults.length == 0 || grantResults[0] != PackageManager.PERMISSION_GRANTED) {
+            Toast.makeText(this, "カメラの権限がないため撮影できません", Toast.LENGTH_LONG).show();
         }
     }
 
@@ -101,6 +106,9 @@ public class CapActivity extends AppCompatActivity {
 
         binding = ActivityCapBinding.inflate(getLayoutInflater());
         setContentView(binding.getRoot());
+        // プレビューとガイド線の位置は画面の左上が基準なので, 画面全体はずらさず, 操作パネルだけに余白を付ける
+        SystemBars.pad(binding.getRoot(), binding.controls,
+                SystemBars.TOP | SystemBars.RIGHT | SystemBars.BOTTOM, true);
 
         // setContentView(R.layout.activity_main);
 
@@ -110,6 +118,7 @@ public class CapActivity extends AppCompatActivity {
         // !
         Button capBtn = binding.cap;
         Button switchLine = binding.switchLine;
+        Button satBtn = binding.satCheck;
         tv1 = binding.tv1;
         tv2 = binding.tv2;
         captureStatusIcon = binding.captureStatusIcon;
@@ -126,14 +135,9 @@ public class CapActivity extends AppCompatActivity {
         TextView isoTxt = binding.isoTxt;
         SeekBar isoBar = binding.isoBar;
         AppCompatImageView isoLock = binding.isoLock;
-        Switch expoSw = binding.expoSwitch;
-        TextView expoTxt = binding.expoTxt;
-        SeekBar expoBar = binding.expoBar;
-        AppCompatImageView expoLock = binding.expoLock;
         AppCompatImageView lineLock = binding.lineLock;
-        focusTxt.setText("Focus:" + focusBar.getProgress() + "");
-        isoTxt.setText("ISO:" + isoBar.getProgress() + "");
-        expoTxt.setText("Exposure:" + expoBar.getProgress() + "");
+        focusTxt.setText(getString(R.string.focus_format, String.valueOf(focusBar.getProgress())));
+        isoTxt.setText(getString(R.string.iso_format, isoBar.getProgress()));
         Log.v("a", "executed onCreate            a");
 
         switchLine.setOnClickListener(new View.OnClickListener() {
@@ -153,19 +157,37 @@ if (isLine) {
                     return;
                 }
                 if(nameText.getText().toString().isEmpty()){
-                    String message = "Please enter a name for the capture sequence.";
+                    String message = getString(R.string.error_enter_sequence_name);
                     Cam.setStatus(Cam.StatusType.ERROR, message, captureStatusIcon, indicator);
                     // Cam.java: setStatusメソッドを使用して、エラーメッセージを表示する
                     return;
                 }
-                int qty = Integer.parseInt(qtyText.getText().toString());
+                int qty;
+                try {
+                    qty = Integer.parseInt(qtyText.getText().toString().trim());
+                } catch (NumberFormatException e) {
+                    qty = 0;
+                }
+                if (qty < 1) {
+                    Cam.setStatus(Cam.StatusType.ERROR, "Please enter a capture quantity of 1 or more.", captureStatusIcon, indicator);
+                    return;
+                }
                 // Log.d("a", String.format("start capture %d ms, %d, %f, %d枚,name:%s", (int) (expo / 1000000L), iso, fd,
                 //         qty, nameText.getText().toString()));
-                cam.startCaptureSession(expo, iso, fd, qty, nameText.getText().toString(), indicator);
-                Log.d("BUTTON", "start capture session！");
                 // captureボタンの透明度を下げる
                 capBtn.setAlpha(0.5f);
                 capBtn.setEnabled(false);
+                satBtn.setAlpha(0.5f);
+                satBtn.setEnabled(false);
+                if (!cam.startCaptureSession(expo, iso, fd, qty, nameText.getText().toString(), indicator)) {
+                    Cam.setStatus(Cam.StatusType.ERROR, "Camera is not ready. Please try again.", captureStatusIcon, indicator);
+                    capBtn.setAlpha(1.0f);
+                    capBtn.setEnabled(true);
+                    satBtn.setAlpha(1.0f);
+                    satBtn.setEnabled(true);
+                    return;
+                }
+                Log.d("BUTTON", "start capture session！");
 
             }
         });
@@ -208,47 +230,35 @@ if (isLine) {
                 setBurstRunning(true);
             }
         });
+        // 今の設定で 1 枚だけ試し撮りして, 一次光の領域が白飛びしていないかを確かめる
+        satBtn.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                if (cam.startSaturationCheck(expo, iso, fd, indicator)) {
+                    Cam.setStatus(Cam.StatusType.LOADING, getString(R.string.status_checking_saturation),
+                            captureStatusIcon, indicator);
+                    capBtn.setAlpha(0.5f);
+                    capBtn.setEnabled(false);
+                    satBtn.setAlpha(0.5f);
+                    satBtn.setEnabled(false);
+                }
+            }
+        });
         zoomFF.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
-                if (zoom == 0) {
-                    zoomFF.setText("UNZOOM");
-                    zoom = 1;
-                    cam.changeValueOfPreview(0, -100, 0, 1);
-                } else {
-                    zoom = 0;
-                    zoomFF.setText("ZOOM FOR FOCUSING");
-                    cam.changeValueOfPreview(0, -100, 0, 0);
-                }
+                // 押すたびに focus と noZoom を行き来する. pointing 中に押したら focus に切り替える
+                setZoom(zoom == 1 ? 0 : 1);
             }
         });
         zoomFP.setOnClickListener(new View.OnClickListener() {
             public void onClick(View v) {
-                if (zoom == 0) {
-                    zoomFP.setText("UNZOOM");
-                    zoom = 2;
-                    cam.transformTextures(2);
-                } else {
-                    zoom = 0;
-                    zoomFP.setText("ZOOM FOR POINTING");
-                    cam.transformTextures(0);
-                }
-            }
-        });
-        expoSw.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
-            @Override
-            public void onCheckedChanged(CompoundButton btn, boolean b) {
-                if (b) {
-                    isLongExpo = true;
-                } else {
-                    isLongExpo = false;
-                }
+                setZoom(zoom == 2 ? 0 : 2);
             }
         });
         focusBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar seekBar, int i, boolean b) {
                 fd = (float) i / 100.0f;
-                focusTxt.setText("Focus:" + fd + "");
+                focusTxt.setText(getString(R.string.focus_format, String.valueOf(fd)));
 
                 cam.changeValueOfPreview(0, fd, 0, -1);
             }
@@ -268,16 +278,42 @@ if (isLine) {
                 isFocusLocked = !isFocusLocked;
 
                 if (isFocusLocked) {
+                    // ロックしたらオートフォーカスも止める (fd は始める前の値に戻る)
+                    if (cam.isAutoFocusing()) {
+                        cam.cancelAutoFocus();
+                    }
                     focusBar.setEnabled(false);
                     focusLock.setImageResource(R.drawable.ic_lock);
                     focusLock.setAlpha(0.5f);
-                    Toast.makeText(CapActivity.this, "Focus bar : Locked", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(CapActivity.this, R.string.toast_focus_locked, Toast.LENGTH_SHORT).show();
                 } else {
-                    focusBar.setEnabled(true);
+                    focusBar.setEnabled(!cam.isAutoFocusing());
                     focusLock.setImageResource(R.drawable.ic_unlock);
                     focusLock.setAlpha(1.0f);
-                    Toast.makeText(CapActivity.this, "Focus bar : Unlocked", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(CapActivity.this, R.string.toast_focus_unlocked, Toast.LENGTH_SHORT).show();
                 }
+                binding.focusAuto.setEnabled(!isFocusLocked);
+            }
+        });
+
+        // オートフォーカス: オンにしたときだけ fd を粗→細でスイープして合わせる. 終わるとオフに戻る.
+        // オフにすると中断 (fd は始める前の値に戻る). フォーカスバーのロック中は使えない
+        binding.focusAuto.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(CompoundButton button, boolean checked) {
+                if (ignoreFocusSwitch) {
+                    return;
+                }
+                if (!checked) {
+                    cam.cancelAutoFocus();
+                    return;
+                }
+                if (isFocusLocked) {
+                    Toast.makeText(CapActivity.this, R.string.toast_auto_focus_locked, Toast.LENGTH_SHORT).show();
+                    setFocusSwitch(false);
+                    return;
+                }
+                startAutoFocus();
             }
         });
 
@@ -293,22 +329,6 @@ if (isLine) {
                     isoBar.setEnabled(true);
                     isoLock.setImageResource(R.drawable.ic_unlock);
                     isoLock.setAlpha(1.0f);
-                }
-            }
-        });
-
-        expoLock.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                isExpoLocked = !isExpoLocked;
-                if (isExpoLocked) {
-                    expoBar.setEnabled(false);
-                    expoLock.setImageResource(R.drawable.ic_lock);
-                    expoLock.setAlpha(0.5f);
-                } else {
-                    expoBar.setEnabled(true);
-                    expoLock.setImageResource(R.drawable.ic_unlock);
-                    expoLock.setAlpha(1.0f);
                 }
             }
         });
@@ -380,7 +400,9 @@ if (isLine) {
                         break;
                 }
 
-                isoTxt.setText("ISO:" + iso + "");
+                // カメラが受け付けない ISO は受け付ける範囲に収める (表示も実際の値にする)
+                iso = cam.clampIso(iso);
+                isoTxt.setText(getString(R.string.iso_format, iso));
                 cam.changeValueOfPreview(iso, -100, 0, -1);
             }
 
@@ -390,46 +412,14 @@ if (isLine) {
 
             @Override
             public void onStopTrackingTouch(SeekBar seekBar) {
-            }
-        });
-        expoBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            @Override
-            public void onProgressChanged(SeekBar seekBar, int i, boolean b) {
-                double ms;
-
-                if (isLongExpo) {
-                    ms = Math.pow(10.0, 2.0 + (double) i * 2.1461280356782 / 100.0);// log_10(30,000) = 4.4771212547197
-                } else {
-                    // min 0.04166 ms
-                    // 2.0(100ms) - -1.3802807343883 = 3.38028073439
-                    ms = Math.pow(10.0, -1.3802807343883 + (double) i * 3.38028073439 / 100.0);
-                }
-                // 1. ミリ秒は (long) にせず double のまま表示に使う（例：小数点以下 2 桁）
-                expoTxt.setText(String.format("Exposure: %.2f ms", ms));
-
-                // 2. ナノ秒（Camera2 API用）は大きな整数になるので (long) にキャストする
-                expo = (long) (ms * 1000000.0);
-
-                cam.changeValueOfPreview(0, -100, expo, -1);
-            }
-
-            @Override
-            public void onStartTrackingTouch(SeekBar seekBar) {
-            }
-
-            @Override
-            public void onStopTrackingTouch(SeekBar seekBar) {
+                // 自動露出がオンなら, 新しい ISO で測り直す
+                exposureControls.onIsoChanged();
             }
         });
         lineBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar seekBar, int i, boolean b) {
-                // 0 ~ 1000
-                if (zoom == 2) {
-                    line.setY(1800 + i / 10);
-                } else {
-                    line.setY(2050 + i / 10);
-                }
+                updateLineY();
             }
 
             @Override
@@ -448,18 +438,48 @@ if (isLine) {
         alarmSound = soundPool.load(this, R.raw.technoalarm, 1);
         shatterSound = soundPool.load(this, R.raw.shatter, 1);
 
-        // cam object
+        // cam object (使うカメラは端末プロファイルで決める. 書かれていなければ RAW で撮れる背面カメラ)
+        camId = DeviceProfiles.cameraId(this);
         cam = new Cam(this, camId, soundPool, alarmSound, shatterSound, tv1, tv2, captureStatusIcon);
 
+        // 露光時間 (ダイヤル / 目盛り, ×2 ÷2, 数値入力, 自動露出, ロック)
+        exposureControls = new ExposureControls(this, binding, new ExposureControls.Host() {
+            @Override
+            public void onExposureChanged(long ns) {
+                expo = ns;
+                cam.changeValueOfPreview(0, -100, expo, -1);
+            }
+
+            @Override
+            public boolean startAutoExposure(long startNs, long minNs, long maxNs,
+                    Cam.AutoExposureListener listener) {
+                if (!cam.startAutoExposure(startNs, minNs, maxNs, iso, fd, listener)) {
+                    return false;
+                }
+                // 測り終わったら Cam がボタンを戻す
+                capBtn.setAlpha(0.5f);
+                capBtn.setEnabled(false);
+                satBtn.setAlpha(0.5f);
+                satBtn.setEnabled(false);
+                return true;
+            }
+
+            @Override
+            public void cancelAutoExposure() {
+                cam.cancelAutoExposure();
+            }
+
+            @Override
+            public void showStatus(Cam.StatusType type, String message) {
+                Cam.setStatus(type, message, captureStatusIcon, indicator);
+            }
+        });
+
+        // request camera permission (カメラを開くのは onResume で行う)
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             ActivityCompat.requestPermissions(this, new String[] { Manifest.permission.CAMERA },
                     CAMERA_PERMISSION_REQUEST_CODE);
-        } else {
-            cam.setupCam();
         }
-        cam.startBackgroundThread();
-        // request camera permission
-        //
 
     }
 
@@ -468,11 +488,10 @@ if (isLine) {
         boolean on = !running;
         binding.focusBar.setEnabled(on && !isFocusLocked);
         binding.isoBar.setEnabled(on && !isIsoLocked);
-        binding.expoBar.setEnabled(on && !isExpoLocked);
+        exposureControls.setInputBlocked(running);
         binding.focusLock.setEnabled(on);
         binding.isoLock.setEnabled(on);
         binding.expoLock.setEnabled(on);
-        binding.expoSwitch.setEnabled(on);
         binding.zoomFF.setEnabled(on);
         binding.zoomFP.setEnabled(on);
         binding.nameText.setEnabled(on);
@@ -484,6 +503,82 @@ if (isLine) {
         binding.burstBtn.setEnabled(true);
         binding.burstBtn.setText(running ? "STOP BURST" : "BURST");
     }
+    private void startAutoFocus() {
+        SeekBar focusBar = binding.focusBar;
+        boolean started = cam.startAutoFocus(focusBar.getMin(), focusBar.getMax(), new Cam.AutoFocusListener() {
+            @Override
+            public void onAutoFocusStep(int position, int done, int total) {
+                Cam.setStatus(Cam.StatusType.LOADING,
+                        getString(R.string.status_auto_focus_measuring, formatFd(position), done, total),
+                        captureStatusIcon, indicator);
+            }
+
+            @Override
+            public void onAutoFocusFinished(Integer best) {
+                setFocusSwitch(false);
+                binding.focusBar.setEnabled(!isFocusLocked);
+                setCaptureButtonsEnabled(!cam.isCapturing());
+                if (best == null) {
+                    Cam.setStatus(Cam.StatusType.ERROR, getString(R.string.status_auto_focus_failed),
+                            captureStatusIcon, indicator);
+                    return;
+                }
+                // fd バーにも反映する (onProgressChanged で fd とプレビューもそろう)
+                binding.focusBar.setProgress(best);
+                fd = best / 100.0f;
+                binding.focusTxt.setText(getString(R.string.focus_format, String.valueOf(fd)));
+                Cam.setStatus(Cam.StatusType.SUCCESS, getString(R.string.status_auto_focus_ok, formatFd(best)),
+                        captureStatusIcon, indicator);
+            }
+        });
+        if (!started) {
+            Toast.makeText(this, R.string.error_auto_focus_busy, Toast.LENGTH_LONG).show();
+            setFocusSwitch(false);
+            return;
+        }
+        // 測っている間は手で fd を動かさせず, 撮影も始めさせない
+        focusBar.setEnabled(false);
+        setCaptureButtonsEnabled(false);
+    }
+
+    private static String formatFd(int position) {
+        return String.format(Locale.US, "%.2f", position / 100.0f);
+    }
+
+    private void setFocusSwitch(boolean checked) {
+        ignoreFocusSwitch = true;
+        binding.focusAuto.setChecked(checked);
+        ignoreFocusSwitch = false;
+    }
+
+    private void setCaptureButtonsEnabled(boolean enabled) {
+        binding.cap.setAlpha(enabled ? 1.0f : 0.5f);
+        binding.cap.setEnabled(enabled);
+        binding.satCheck.setAlpha(enabled ? 1.0f : 0.5f);
+        binding.satCheck.setEnabled(enabled);
+    }
+
+    // ズームを切り替える (0:noZoom 1:focusing 2:pointing).
+    // 2 つのボタンの表示, プレビュー, ガイド線の位置をまとめてそろえる
+    private void setZoom(int mode) {
+        zoom = mode;
+        binding.zoomFF.setText(mode == 1 ? R.string.unzoom : R.string.zoom_for_focusing);
+        binding.zoomFP.setText(mode == 2 ? R.string.unzoom : R.string.zoom_for_pointing);
+        cam.setZoom(mode);
+        updateLineY();
+    }
+
+    // ガイド線の位置 (lineBar: 0 ~ 1000). pointing ではプレビューが拡大されるので別の位置.
+    // 筐体と画面によるので端末プロファイルから
+    private void updateLineY() {
+        DeviceProfile profile = DeviceProfiles.current(this);
+        int i = binding.lineBar.getProgress();
+        if (zoom == 2) {
+            binding.line.setY((float) profile.guideLineYPointing() + i / 10);
+        } else {
+            binding.line.setY((float) profile.guideLineY() + i / 10);
+        }
+    }
 
     @Override
     protected void onResume() {
@@ -491,6 +586,13 @@ if (isLine) {
 
         cam.startBackgroundThread();
         cam.setupCam();
+        // onPause で撮影が中断されていたらボタンを押せる状態に戻す
+        if (!cam.isCapturing()) {
+            binding.cap.setAlpha(1.0f);
+            binding.cap.setEnabled(true);
+            binding.satCheck.setAlpha(1.0f);
+            binding.satCheck.setEnabled(true);
+        }
     }
 
     @Override

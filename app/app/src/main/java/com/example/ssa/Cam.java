@@ -3,6 +3,7 @@
 package com.example.ssa;
 
 import java.time.Instant;
+import java.util.Locale;
 import android.content.ContentUris;
 import android.graphics.Matrix;
 import android.graphics.RectF;
@@ -25,6 +26,7 @@ import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Build;
 import android.os.SystemClock;
+import android.util.Range;
 import android.util.Size;
 import android.view.Surface;
 import android.view.TextureView;
@@ -33,11 +35,13 @@ import android.widget.Button;
 import android.widget.EditText;
 import android.widget.SeekBar;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import com.example.ssa.databinding.ActivityCapBinding;
 import android.content.Context;
 import android.graphics.ImageFormat;
 import android.hardware.camera2.*;
+import android.hardware.camera2.params.BlackLevelPattern;
 import android.hardware.camera2.params.StreamConfigurationMap;
 import android.media.Image;
 import android.media.ImageReader;
@@ -59,6 +63,7 @@ import androidx.core.content.ContextCompat;
 import android.widget.ImageView;
 import androidx.swiperefreshlayout.widget.CircularProgressDrawable;
 import android.graphics.Color;
+import android.graphics.Bitmap;
 
 public class Cam {
 
@@ -77,6 +82,11 @@ public class Cam {
 
     private int maxW, maxH;
     private float maxZoom; // 8.0
+    private int zoomMode = 0; // いまのズーム. 0:noZoom 1:focus 2:pointing
+
+    // 端末ごとの設定 (プレビューの見せ方・カラーフィルタ配列)
+    private DeviceProfile profile;
+    private int cfa = DeviceProfile.CFA_GBRG;
 
     private Activity activity;
 
@@ -95,7 +105,8 @@ public class Cam {
     private Handler backgroundHandler;
 
     private boolean doPreview;
-    private boolean isCapturing = false;
+    private volatile boolean isCapturing = false;
+    private volatile boolean isOpening = false;
 
     private boolean focus_lock = false;
 
@@ -103,10 +114,57 @@ public class Cam {
     private String sequenceName = "test";
     private int currentCount = 0;
 
+    // 白飛びチェック
+    private int whiteLevel = 0; // 0 なら不明 (チェックしない)
+    private volatile boolean checkOnly = false; // 試し撮り中 (保存もスタックもしない)
+    private int saturatedFrames = 0; // 今の capture sequence で白飛びしていた枚数
+    private double blackLevel = 0;
+
+    // 自動露出 (試し撮りを繰り返して露光時間を決める). 結果は UI スレッドで届く
+    public interface AutoExposureListener {
+        // 次の試し撮りを始めた
+        void onAutoExposureShot(long ns);
+
+        // 終わった. outcome が null なら失敗か中断 (露光時間は変えない)
+        void onAutoExposureFinished(AutoExposure.Outcome outcome, long ns, double fill);
+    }
+
+    private volatile AutoExposure metering; // 測っていないときは null
+    private volatile boolean meteringCancelled = false;
+    private AutoExposureListener meteringListener;
+    private int meteringIso;
+    private float meteringFd;
+
+    // 自前のオートフォーカス (fd を粗→細の 2 段階でスイープし, プレビューの輝線が一番シャープな fd を探す).
+    // 撮影はせず, プレビューのまま LENS_FOCUS_DISTANCE だけを変える. 結果は UI スレッドで届く
+    public interface AutoFocusListener {
+        // 次の位置 (fd バーの目盛り) を測り始めた. done 個目 / total 個中
+        void onAutoFocusStep(int position, int done, int total);
+
+        // 終わった. best が null なら失敗か中断 (fd は始める前の値に戻してある)
+        void onAutoFocusFinished(Integer best);
+    }
+
+    // レンズが止まったと報告されたフレームを何枚待ってからプレビューを取り込むか
+    // (1 枚目は露光の途中でレンズが動いていたかもしれないので 2 枚)
+    private static final int FOCUS_STABLE_FRAMES = 2;
+    // 1 つの位置で待つ上限 (これに露光時間の 3 倍を足す). 過ぎたらそのまま取り込む
+    private static final long FOCUS_STEP_TIMEOUT_MS = 2000;
+
+    private volatile AutoFocus focusing; // 測っていないときは null
+    private volatile boolean focusCancelled = false;
+    private AutoFocusListener focusListener;
+    private Float focusStartFd; // 始める前の fd (失敗・中断のときに戻す)
+    private int focusTag = 0; // 今の位置のプレビュー要求に付ける目印
+    private int focusStableFrames = 0;
+    private boolean focusGrabbing = false;
+
     // constructor
     public Cam(Activity activity, String camId, SoundPool soundPool, int alarmSound, int shatterSound) {
         this.activity = activity;
         this.camId = camId;
+        this.profile = DeviceProfiles.current(activity);
+        this.cfa = DeviceProfiles.cfa(activity);
         this.soundPool = soundPool;
         this.alarmSound = alarmSound;
         this.shatterSound = shatterSound;
@@ -117,6 +175,8 @@ public class Cam {
             TextureView tv2) {
         this.activity = activity;
         this.camId = camId;
+        this.profile = DeviceProfiles.current(activity);
+        this.cfa = DeviceProfiles.cfa(activity);
         this.soundPool = soundPool;
         this.alarmSound = alarmSound;
         this.shatterSound = shatterSound;
@@ -131,10 +191,9 @@ public class Cam {
         this.captureStatusIcon = captureStatusIcon;
     }
 
-    public static Uri getUri(Activity activity, String path, String name, String type, ContentResolver resolver,
-            ContentValues values) {
+    // path(RELATIVE_PATH) 下の name というファイルを探す. 無ければ null
+    public static Uri findUri(ContentResolver resolver, String path, String name) {
         Uri collection = MediaStore.Files.getContentUri("external");
-        Uri uri = null;
         String selection = MediaStore.MediaColumns.DISPLAY_NAME + "=? AND " + MediaStore.MediaColumns.RELATIVE_PATH
                 + "=?";
         String[] selectionArgs = new String[] { name, path };
@@ -146,18 +205,32 @@ public class Cam {
                 selectionArgs,
                 null)) {
             if (cursor != null && cursor.moveToFirst()) {
-                Log.d("a", "ありましたよっ！");
                 long id = cursor.getLong(cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID));
-                // exsists
-                uri = ContentUris.withAppendedId(collection, id);
-            } else {
-                Log.d("a", "な、ないです…");
+                // exists
+                return ContentUris.withAppendedId(collection, id);
             }
-
         }
+        return null;
+    }
+
+    // 書き込みが終わったファイルを確定する. 失敗していたら中途半端なファイルを残さないよう消す
+    public static void finishOutput(ContentResolver resolver, Uri uri, ContentValues values, boolean succeeded) {
+        if (succeeded) {
+            values.clear();
+            values.put(MediaStore.MediaColumns.IS_PENDING, 0);
+            resolver.update(uri, values, null, null);
+        } else {
+            resolver.delete(uri, null, null);
+        }
+    }
+
+    // 既存ファイルを上書きする場合は "wt" で開くこと ("w" だと切り詰められず古い内容が末尾に残る)
+    public static Uri getUri(Activity activity, String path, String name, String type, ContentResolver resolver,
+            ContentValues values) {
+        Uri uri = findUri(resolver, path, name);
 
         if (uri == null) {
-            // does not exsists
+            // does not exist
             values.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
             values.put(MediaStore.MediaColumns.MIME_TYPE, type);
             values.put(MediaStore.MediaColumns.RELATIVE_PATH, path);
@@ -167,14 +240,29 @@ public class Cam {
     }
 
     private void setup() {
+        // onResume / onSurfaceTextureAvailable の両方から呼ばれるので二重に開かないようにする
+        if (camDev != null || isOpening) {
+            return;
+        }
+        if (ContextCompat.checkSelfPermission(activity, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            return;
+        }
+        if (backgroundHandler == null) {
+            startBackgroundThread();
+        }
         CameraManager manager = (CameraManager) activity.getSystemService(Context.CAMERA_SERVICE);
         try {
 
             camCharacteristics = manager.getCameraCharacteristics(camId);
             StreamConfigurationMap map = camCharacteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
-            maxZoom = camCharacteristics.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM);
+            Float maxDigitalZoom = camCharacteristics.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM);
+            maxZoom = maxDigitalZoom != null ? maxDigitalZoom : 1.0f;
             Log.d("a", "maxzoom :" + maxZoom); // 8.0
-            Size[] rawSizes = map.getOutputSizes(ImageFormat.RAW_SENSOR);
+            Size[] rawSizes = map != null ? map.getOutputSizes(ImageFormat.RAW_SENSOR) : null;
+            if (rawSizes == null || rawSizes.length == 0) {
+                postError("このカメラは RAW 撮影に対応していません");
+                return;
+            }
             Size largestRaw = rawSizes[0];
             for (Size s : rawSizes) {
                 if (s.getWidth() * s.getHeight() > largestRaw.getWidth() * largestRaw.getHeight())
@@ -182,6 +270,14 @@ public class Cam {
             }
             maxW = largestRaw.getWidth();
             maxH = largestRaw.getHeight();
+            Integer white = camCharacteristics.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL);
+            whiteLevel = (white != null) ? white : 0;
+            BlackLevelPattern black = camCharacteristics.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN);
+            blackLevel = 0;
+            if (black != null) {
+                blackLevel = (black.getOffsetForIndex(0, 0) + black.getOffsetForIndex(1, 0)
+                        + black.getOffsetForIndex(0, 1) + black.getOffsetForIndex(1, 1)) / 4.0;
+            }
             rawImgReader = ImageReader.newInstance(maxW, maxH, ImageFormat.RAW_SENSOR, 2);
             rawImgReader.setOnImageAvailableListener(onRawImageAvailableListener, backgroundHandler);
 
@@ -204,18 +300,56 @@ public class Cam {
         Log.v("a", "opencam()");
         try {
             CameraManager manager = (CameraManager) activity.getSystemService(Context.CAMERA_SERVICE);
+            isOpening = true;
             manager.openCamera(camId, stateCallback, backgroundHandler);
         } catch (SecurityException e) {
+            isOpening = false;
             e.printStackTrace();
         } catch (Exception e) {
+            isOpening = false;
             e.printStackTrace();
         }
+    }
+
+    public boolean isCapturing() {
+        return isCapturing;
     }
 
     public void closeCam() {
         Log.v("a", "closeCam()");
         // 連射中に画面を離れたら、そこまでで打ち切る (撮れた分と記録は残す)
         abortBurst("interrupted (camera closed)");
+        if (isCapturing) {
+            // 撮影途中で画面を離れたらシーケンスは中断扱い
+            isCapturing = false;
+            postError("撮影が中断されました");
+        }
+        if (metering != null) {
+            // 自動露出の途中で画面を離れたら中断扱い (プレビューはこの後閉じるので再開しない)
+            final AutoExposureListener listener = meteringListener;
+            metering = null;
+            meteringListener = null;
+            if (listener != null) {
+                listener.onAutoExposureFinished(null, 0, 0);
+            }
+        }
+        if (focusing != null) {
+            // オートフォーカスの途中で画面を離れたら中断扱い (プレビューはこの後閉じるので戻さない)
+            final AutoFocusListener listener = focusListener;
+            focusing = null;
+            focusListener = null;
+            if (listener != null) {
+                listener.onAutoFocusFinished(null);
+            }
+        }
+        checkOnly = false;
+        synchronized (this) {
+            if (pendingImage != null) {
+                pendingImage.close();
+                pendingImage = null;
+            }
+            pendingResult = null;
+        }
         if (capSession != null) {
             capSession.close();
             capSession = null;
@@ -253,11 +387,6 @@ public class Cam {
                         @Override
                         public void onConfigured(@NonNull CameraCaptureSession session) {
                             capSession = session;
-                            long maxExpo = camCharacteristics.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
-                                    .getUpper();
-                            long minExpo = camCharacteristics.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
-                                    .getLower();
-                            Log.d("a", "max expose time : " + maxExpo + "min expose time : " + minExpo);
                             capRequestBuilder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF);
                             capRequestBuilder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, 100000000L);
                             capRequestBuilder.set(CaptureRequest.SENSOR_SENSITIVITY, 3200);
@@ -269,6 +398,8 @@ public class Cam {
                             // OIS
                             capRequestBuilder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
                                     CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF);
+                            // 開き直したときも, 前と同じズームで始める
+                            setZoomCrop(zoomMode);
 
                             // preview
                             try {
@@ -288,11 +419,60 @@ public class Cam {
         }
     }
 
+    // カメラが受け付ける範囲に収めた ISO. カメラを開く前はそのまま返す
+    public int clampIso(int iso) {
+        Range<Integer> r = camCharacteristics != null
+                ? camCharacteristics.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE) : null;
+        return r != null ? r.clamp(iso) : iso;
+    }
+
+    // ズームを切り替える (0:noZoom 1:focus 2:pointing).
+    // カメラを開く前でも覚えておき, 開いたときに同じズームで始める
+    public void setZoom(int zoom) {
+        if (capRequestBuilder == null || capSession == null) {
+            zoomMode = zoom;
+            transformTextures(zoom);
+            return;
+        }
+        changeValueOfPreview(0, -100, 0, zoom);
+    }
+
+    // センサーの切り出し. focus のときだけ一次光のあたりを 1/4 に切り出し, ほかは全体を使う
+    // (pointing はプレビューの拡大だけで, 切り出しはしない)
+    private void setZoomCrop(int zoom) {
+        Rect sensorRect = camCharacteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+        if (zoom == 1) {
+            int cropW = sensorRect.width() / 4;
+            // int cropH = cropW * maxH/maxW;
+            int cropH = sensorRect.height() / 4;
+            int cropX = (sensorRect.width() - cropW) / 2;
+            int cropY = (int) ((float) profile.focusZoomCenterY() * (float) sensorRect.height() - (float) cropH / 2.0F);
+
+            Log.d("a", String.format("%d,%d,%d,%d", cropX, cropY, cropX + cropW, cropY + cropH));
+
+            Rect zoomRect = new Rect(cropX, cropY, cropX + cropW, cropY + cropH);
+
+            // capRequestBuilder.set(CaptureRequest.CONTROL_ZOOM_RATIO, 3.0f);
+            // capRequestBuilder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+            // CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF);
+            capRequestBuilder.set(CaptureRequest.SCALER_CROP_REGION, zoomRect);
+        } else {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                capRequestBuilder.set(CaptureRequest.CONTROL_ZOOM_RATIO, 1.0f);
+            }
+            capRequestBuilder.set(CaptureRequest.SCALER_CROP_REGION, sensorRect);
+        }
+    }
+
     // iso 50,64,80,100,
     // 125,160,200,250,
     // 320,400,500,640,
     // 800,1600,3200
     public void changeValueOfPreview(int iso, float fd, long expo, int zoom) {
+        // カメラを開く前 (プレビューがまだない) は何もしない
+        if (capRequestBuilder == null || capSession == null) {
+            return;
+        }
 
         if (iso != 0) {
             capRequestBuilder.set(CaptureRequest.SENSOR_SENSITIVITY, iso);
@@ -306,43 +486,25 @@ public class Cam {
             capRequestBuilder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, expo);
         }
         if (zoom != -1) {
-            Rect sensorRect = camCharacteristics.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
-            if (zoom == 0) {
-                transformTextures(0);
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    capRequestBuilder.set(CaptureRequest.CONTROL_ZOOM_RATIO, 1.0f);
-                }
-                capRequestBuilder.set(CaptureRequest.SCALER_CROP_REGION, sensorRect);
-            } else if (zoom == 1) {
-                transformTextures(1);
-                int cropW = sensorRect.width() / 4;
-                // int cropH = cropW * maxH/maxW;
-                int cropH = sensorRect.height() / 4;
-                int cropX = (sensorRect.width() - cropW) / 2;
-                int cropY = (int) (0.4F * (float) sensorRect.height() - (float) cropH / 2.0F);
-
-                Log.d("a", String.format("%d,%d,%d,%d", cropX, cropY, cropX + cropW, cropY + cropH));
-
-                Rect zoomRect = new Rect(cropX, cropY, cropX + cropW, cropY + cropH);
-
-                // capRequestBuilder.set(CaptureRequest.CONTROL_ZOOM_RATIO, 3.0f);
-                // capRequestBuilder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-                // CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF);
-                capRequestBuilder.set(CaptureRequest.SCALER_CROP_REGION, zoomRect);
-            }
+            zoomMode = zoom;
+            transformTextures(zoom);
+            setZoomCrop(zoom);
         }
 
-        // preview
+        // preview (オートフォーカス中はレンズが止まったかを見続ける)
         try {
-            capSession.setRepeatingRequest(capRequestBuilder.build(), null, backgroundHandler);
+            capSession.setRepeatingRequest(capRequestBuilder.build(), focusing != null ? focusCallback : null,
+                    backgroundHandler);
         } catch (CameraAccessException e) {
             e.printStackTrace();
         }
     }
 
-public void startCaptureSession(long expo, int iso, float fd, int qty, String name, TextView indicator) {
-        if (camDev == null)
-            return;
+    // 撮影を開始できたら true. カメラの準備ができていなければ false
+    public boolean startCaptureSession(long expo, int iso, float fd, int qty, String name, TextView indicator) {
+        if (camDev == null || capSession == null || rawImgReader == null || isCapturing || checkOnly
+                || focusing != null)
+            return false;
 
         try {
             capSession.abortCaptures();
@@ -357,6 +519,8 @@ public void startCaptureSession(long expo, int iso, float fd, int qty, String na
         this.fd = fd;
         this.indicator = indicator;
         currentCount = 0;
+        consecutiveFailures = 0;
+        saturatedFrames = 0;
         Log.d("a", String.format("Capturing…\n%s, %d ms, %d, %f\n%d/%d done", name, expo, iso, fd, currentCount, qty));
         // indicator.setText(String.format("Capturing…\n%s, %d ms, %d, %f\n%d/%d
         // done",name,expo,iso,fd,currentCount,qty));
@@ -374,17 +538,44 @@ public void startCaptureSession(long expo, int iso, float fd, int qty, String na
             // Log.v("a", String.format("start capture %d sec",(int)(expo/1000000L)));
         } catch (CameraAccessException e) {
             e.printStackTrace();
+            return false;
         }
 
         isCapturing = true;
         capture();
+        return true;
+    }
 
+    // UI に失敗を表示して CAPTURE ボタンを押せる状態に戻す
+    private void postError(String message) {
+        if (indicator == null) {
+            Log.e("a", message);
+            activity.runOnUiThread(() -> Toast.makeText(activity, message, Toast.LENGTH_LONG).show());
+            return;
+        }
+        indicator.post(new Runnable() {
+            @Override
+            public void run() {
+                setStatus(StatusType.ERROR, message, captureStatusIcon, indicator);
+                enableButton(R.id.cap);
+                enableButton(R.id.sat_check);
+            }
+        });
     }
 
     private void capture() {
+        if (!isCapturing) {
+            return;
+        }
+        if (camDev == null || capSession == null) {
+            isCapturing = false;
+            postError("カメラが閉じられたため撮影を中断しました");
+            return;
+        }
         if (sequenceLength <= currentCount) {
 
             // end of capture sequence
+            isCapturing = false;
             soundPool.play(alarmSound, 1.0f, 1.0f, 0, 1, 1);
             // save csv & tiff
             // File file = new File(activity.getExternalFilesDir(null), "metadata.csv");
@@ -419,47 +610,52 @@ public void startCaptureSession(long expo, int iso, float fd, int qty, String na
             // activity.getContentResolver().insert(MediaStore.Files.getContentUri("external"),
             // values);
 
-            try {
-                if (uriCsv != null && uriTiff != null && uriPng != null) {
-                    // csv(metadata)
-                    try (OutputStream output = activity.getContentResolver().openOutputStream(uriCsv)) {
+            String saveError = null;
+            if (uriCsv == null || uriTiff == null || uriPng == null) {
+                saveError = "保存先のファイルを作成できません";
+            } else {
+                // csv(metadata)
+                try (OutputStream output = activity.getContentResolver().openOutputStream(uriCsv, "wt")) {
 
-                        String metadata = String.format("%s, %s,  ISO %d, fd %f, %d msec * %d ", sequenceName,
-                                Instant.now().toString(), iso, fd, expo, sequenceLength);
+                    // 後ろの cfa はスペクトル出力が別の端末で行われても Bayer 配列を正しく扱うため
+                    String metadata = String.format(Locale.US, "%s, %s,  ISO %d, fd %f, %d msec * %d , cfa %s, device %s",
+                            sequenceName, Instant.now().toString(), iso, fd, expo, sequenceLength,
+                            DeviceProfile.cfaName(cfa), Build.MODEL);
 
-                        output.write(metadata.getBytes("UTF-8"));
+                    output.write(metadata.getBytes("UTF-8"));
+                    finishOutput(resolver, uriCsv, valuesCsv, true);
 
-                        valuesCsv.clear();
-                        valuesCsv.put(MediaStore.MediaColumns.IS_PENDING, 0);
-                        resolver.update(uriCsv, valuesCsv, null, null);
-
-                        Log.d("a", "csv saved at " + uriCsv.toString());
-                    } catch (IOException e) {
-                        e.printStackTrace();
-                        resolver.delete(uriCsv, null, null);
-                    }
-                    // imgs
-                    ParcelFileDescriptor pfdTiff = resolver.openFileDescriptor(uriTiff, "w");
-                    ParcelFileDescriptor pfdPng = resolver.openFileDescriptor(uriPng, "w");
-                    if (pfdTiff != null && pfdPng != null) {
-                        Log.d("a_saveImg", saveImg(pfdTiff.getFd(), pfdPng.getFd()));
-                        pfdTiff.close();
-                        pfdPng.close();
-
-                        valuesTiff.clear();
-                        valuesTiff.put(MediaStore.MediaColumns.IS_PENDING, 0);
-                        resolver.update(uriTiff, valuesTiff, null, null);
-                        valuesPng.clear();
-                        valuesPng.put(MediaStore.MediaColumns.IS_PENDING, 0);
-                        resolver.update(uriPng, valuesPng, null, null);
-
-                        Log.d("a", "saved");
-
-                    }
-
+                    Log.d("a", "csv saved at " + uriCsv.toString());
+                } catch (IOException e) {
+                    e.printStackTrace();
+                    finishOutput(resolver, uriCsv, valuesCsv, false);
+                    saveError = "metadata.csv の保存に失敗しました";
                 }
-            } catch (IOException e) {
-                e.printStackTrace();
+                // imgs
+                String imgError;
+                try (ParcelFileDescriptor pfdTiff = resolver.openFileDescriptor(uriTiff, "wt");
+                        ParcelFileDescriptor pfdPng = resolver.openFileDescriptor(uriPng, "wt")) {
+                    if (pfdTiff != null && pfdPng != null) {
+                        imgError = saveImg(pfdTiff.getFd(), pfdPng.getFd(), cfa);
+                    } else {
+                        imgError = "画像ファイルを開けません";
+                    }
+                } catch (IOException e) {
+                    e.printStackTrace();
+                    imgError = "画像の保存に失敗しました: " + e.getMessage();
+                }
+                boolean imgSaved = imgError.isEmpty();
+                finishOutput(resolver, uriTiff, valuesTiff, imgSaved);
+                finishOutput(resolver, uriPng, valuesPng, imgSaved);
+                if (!imgSaved) {
+                    saveError = imgError;
+                } else {
+                    Log.d("a", "saved");
+                }
+            }
+            if (saveError != null) {
+                postError(saveError);
+                return;
             }
 
             /*
@@ -504,8 +700,8 @@ public void startCaptureSession(long expo, int iso, float fd, int qty, String na
             indicator.post(new Runnable() {
                 @Override
                 public void run() {
-                    String message = String.format("Capture Sequence completed!\nSequence: %s, \nExposure: %d ms, ISO: %d, Focus: %f\n%d/%d done",
-                             sequenceName, expo, iso, fd, currentCount, sequenceLength);
+                    String message = withSaturationWarning(activity.getString(R.string.status_capture_completed,
+                             sequenceName, expo, iso, fd, currentCount, sequenceLength));
                     setStatus(StatusType.SUCCESS, message, captureStatusIcon, indicator);
 
                     // Context 経由で Activity から CAPTURE ボタンを取得して透明度を戻す
@@ -517,6 +713,7 @@ public void startCaptureSession(long expo, int iso, float fd, int qty, String na
                             capBtn.setAlpha(1.0f); // ボタンの透明度を元に戻す
                             capBtn.setEnabled(true); // もし無効化（Disabled）していた場合はタップ可能に戻す
                         }
+                        enableButton(R.id.sat_check);
                     }
                 }
             });
@@ -525,7 +722,7 @@ public void startCaptureSession(long expo, int iso, float fd, int qty, String na
             indicator.post(new Runnable() {
                 @Override
                 public void run() {
-                    String message = String.format("Capturing…\nSequence: %s, \nExposure: %d ms, ISO: %d, Focus: %f\n%d/%d done", sequenceName, expo, iso, fd, currentCount, sequenceLength);
+                    String message = withSaturationWarning(activity.getString(R.string.status_capturing, sequenceName, expo, iso, fd, currentCount, sequenceLength));
                     setStatus(StatusType.LOADING, message, captureStatusIcon, indicator);
 
                 }
@@ -533,13 +730,399 @@ public void startCaptureSession(long expo, int iso, float fd, int qty, String na
             try {
                 capSession.capture(capSequenceBuilder.build(), capCallback, backgroundHandler);
                 Log.d("a", "start capture No." + currentCount);
-            } catch (CameraAccessException e) {
+            } catch (CameraAccessException | IllegalStateException e) {
                 e.printStackTrace();
+                isCapturing = false;
+                postError("撮影に失敗しました: " + e.getMessage());
             }
         }
         return;
     }
     
+    // 白飛びチェック: 今の設定で 1 枚だけ試し撮りし, 一次光領域の RAW 値を調べる (保存はしない)。
+    // 試し撮りを始められたら true
+    public boolean startSaturationCheck(long expo, int iso, float fd, TextView indicator) {
+        if (camDev == null || capSession == null || rawImgReader == null || isCapturing || checkOnly
+                || focusing != null) {
+            return false;
+        }
+        this.indicator = indicator;
+        try {
+            capSession.abortCaptures();
+
+            CaptureRequest.Builder builder = camDev.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
+            builder.addTarget(rawImgReader.getSurface());
+            builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF);
+            builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, expo);
+            builder.set(CaptureRequest.SENSOR_SENSITIVITY, iso);
+            builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF);
+            builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, fd);
+
+            checkOnly = true;
+            capSession.capture(builder.build(), checkCallback, backgroundHandler);
+            return true;
+        } catch (CameraAccessException | IllegalStateException e) {
+            e.printStackTrace();
+            checkOnly = false;
+            return false;
+        }
+    }
+
+    // 自動露出: startNs から試し撮りを繰り返し, 一次光領域のピークがちょうどよくなる露光時間を
+    // minNs - maxNs の中で探す. 試し撮りは保存しない.
+    // 始められたら true. 経過と結果は listener に UI スレッドで届く
+    public boolean startAutoExposure(long startNs, long minNs, long maxNs, int iso, float fd,
+            AutoExposureListener listener) {
+        if (camDev == null || capSession == null || rawImgReader == null || isCapturing || checkOnly
+                || focusing != null || whiteLevel <= 0) {
+            return false;
+        }
+        try {
+            capSession.abortCaptures();
+        } catch (CameraAccessException | IllegalStateException e) {
+            e.printStackTrace();
+            return false;
+        }
+        metering = new AutoExposure(startNs, minNs, maxNs);
+        meteringCancelled = false;
+        meteringListener = listener;
+        meteringIso = iso;
+        meteringFd = fd;
+        checkOnly = true;
+        if (!shootMetering()) {
+            finishMetering(null);
+        }
+        return true;
+    }
+
+    // 自動露出をやめる. 今撮っている 1 枚が終わったら, 露光時間を変えずに終わる
+    public void cancelAutoExposure() {
+        meteringCancelled = true;
+    }
+
+    private boolean shootMetering() {
+        AutoExposure m = metering;
+        if (m == null || capSession == null) {
+            return false;
+        }
+        final long ns = m.exposureNs();
+        try {
+            CaptureRequest.Builder builder = camDev.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
+            builder.addTarget(rawImgReader.getSurface());
+            builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF);
+            builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, ns);
+            builder.set(CaptureRequest.SENSOR_SENSITIVITY, meteringIso);
+            builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF);
+            builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, meteringFd);
+            capSession.capture(builder.build(), checkCallback, backgroundHandler);
+        } catch (CameraAccessException | IllegalStateException e) {
+            e.printStackTrace();
+            return false;
+        }
+        final AutoExposureListener listener = meteringListener;
+        if (listener != null) {
+            activity.runOnUiThread(() -> listener.onAutoExposureShot(ns));
+        }
+        return true;
+    }
+
+    private void onMeteringImage(SaturationChecker.Result result) {
+        AutoExposure m = metering;
+        if (m == null) {
+            return;
+        }
+        if (result == null || meteringCancelled) {
+            finishMetering(null);
+            return;
+        }
+        if (m.feed(result.anySaturated(), AutoExposure.fill(result, blackLevel))) {
+            if (!shootMetering()) {
+                finishMetering(null);
+            }
+            return;
+        }
+        finishMetering(m);
+    }
+
+    // 自動露出の後始末 (m が null なら失敗か中断). プレビューを決まった露光時間で再開し, ボタンを戻す
+    private void finishMetering(final AutoExposure m) {
+        final AutoExposureListener listener = meteringListener;
+        metering = null;
+        meteringListener = null;
+        checkOnly = false;
+        try {
+            if (capSession != null) {
+                if (m != null) {
+                    capRequestBuilder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, m.exposureNs());
+                }
+                capSession.setRepeatingRequest(capRequestBuilder.build(), null, backgroundHandler);
+            }
+        } catch (CameraAccessException | IllegalStateException e) {
+            e.printStackTrace();
+        }
+        activity.runOnUiThread(() -> {
+            if (listener != null) {
+                if (m != null) {
+                    listener.onAutoExposureFinished(m.outcome(), m.exposureNs(), m.fill());
+                } else {
+                    listener.onAutoExposureFinished(null, 0, 0);
+                }
+            }
+            enableButton(R.id.cap);
+            enableButton(R.id.sat_check);
+        });
+    }
+
+    // オートフォーカス: fd バーの目盛り min - max (1 目盛り = fd 0.01) を粗→細でスイープする.
+    // 撮影・試し撮り・自動露出の最中は始めない. 始められたら true
+    public boolean startAutoFocus(int min, int max, AutoFocusListener listener) {
+        if (camDev == null || capSession == null || capRequestBuilder == null || isCapturing || checkOnly
+                || metering != null || focusing != null || backgroundHandler == null) {
+            return false;
+        }
+        final AutoFocus af = new AutoFocus(min, max);
+        focusStartFd = capRequestBuilder.get(CaptureRequest.LENS_FOCUS_DISTANCE);
+        focusCancelled = false;
+        focusListener = listener;
+        focusing = af;
+        backgroundHandler.post(() -> moveFocus(af));
+        return true;
+    }
+
+    // オートフォーカスをやめる. fd は始める前の値に戻る
+    public void cancelAutoFocus() {
+        focusCancelled = true;
+        final AutoFocus af = focusing;
+        final Handler handler = backgroundHandler;
+        if (af != null && handler != null) {
+            handler.post(() -> {
+                if (focusing == af && !focusGrabbing) {
+                    finishFocus(af);
+                }
+            });
+        }
+    }
+
+    public boolean isAutoFocusing() {
+        return focusing != null;
+    }
+
+    // af.current() の位置にレンズを動かし, 止まるのを待つ (backgroundHandler の上で呼ぶ)
+    private void moveFocus(final AutoFocus af) {
+        if (focusing != af) {
+            return;
+        }
+        if (focusCancelled || capSession == null) {
+            finishFocus(af);
+            return;
+        }
+        final int position = af.current();
+        final int tag = ++focusTag;
+        focusStableFrames = 0;
+        focusGrabbing = false;
+        try {
+            capRequestBuilder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF);
+            capRequestBuilder.set(CaptureRequest.LENS_FOCUS_DISTANCE, position / 100.0f);
+            capRequestBuilder.setTag(tag);
+            capSession.setRepeatingRequest(capRequestBuilder.build(), focusCallback, backgroundHandler);
+        } catch (CameraAccessException | IllegalStateException e) {
+            e.printStackTrace();
+            finishFocus(af);
+            return;
+        }
+        final AutoFocusListener listener = focusListener;
+        final int done = af.measured() + 1;
+        final int total = af.total();
+        if (listener != null) {
+            activity.runOnUiThread(() -> listener.onAutoFocusStep(position, done, total));
+        }
+        // フレームが届かない (露光がとても長いなど) ときの逃げ道
+        Long expoNs = capRequestBuilder.get(CaptureRequest.SENSOR_EXPOSURE_TIME);
+        long timeoutMs = FOCUS_STEP_TIMEOUT_MS + (expoNs != null ? 3 * expoNs / 1000000L : 0);
+        backgroundHandler.postDelayed(() -> {
+            if (focusing == af && focusTag == tag && !focusGrabbing) {
+                grabFocusFrame(af, tag);
+            }
+        }, timeoutMs);
+    }
+
+    private final CameraCaptureSession.CaptureCallback focusCallback = new CameraCaptureSession.CaptureCallback() {
+        @Override
+        public void onCaptureCompleted(@NonNull CameraCaptureSession session, @NonNull CaptureRequest request,
+                @NonNull TotalCaptureResult result) {
+            final AutoFocus af = focusing;
+            Object tag = request.getTag();
+            if (af == null || focusGrabbing || !(tag instanceof Integer) || (Integer) tag != focusTag) {
+                return;
+            }
+            Integer lensState = result.get(CaptureResult.LENS_STATE);
+            if (lensState != null && lensState != CaptureResult.LENS_STATE_STATIONARY) {
+                focusStableFrames = 0;
+                return;
+            }
+            focusStableFrames++;
+            if (focusStableFrames >= FOCUS_STABLE_FRAMES) {
+                grabFocusFrame(af, focusTag);
+            }
+        }
+    };
+
+    // 今のプレビュー (tv1) を取り込んで評価値を計算し, 次の位置へ進む
+    private void grabFocusFrame(final AutoFocus af, final int tag) {
+        focusGrabbing = true;
+        activity.runOnUiThread(() -> {
+            Bitmap bmp = (focusing == af && tv1 != null && tv1.isAvailable()) ? tv1.getBitmap() : null;
+            final int w = bmp != null ? bmp.getWidth() : 0;
+            final int h = bmp != null ? bmp.getHeight() : 0;
+            final int[] pixels = bmp != null ? new int[w * h] : null;
+            if (bmp != null) {
+                bmp.getPixels(pixels, 0, w, 0, 0, w, h);
+                bmp.recycle();
+            }
+            Handler handler = backgroundHandler;
+            if (handler == null) {
+                return;
+            }
+            handler.post(() -> {
+                if (focusing != af || focusTag != tag) {
+                    return;
+                }
+                if (focusCancelled) {
+                    finishFocus(af);
+                    return;
+                }
+                double score = pixels != null ? AutoFocus.sharpness(pixels, w, h) : Double.NaN;
+                Log.d("a", String.format(Locale.US, "autofocus fd=%.2f score=%.6f", af.current() / 100.0f, score));
+                if (af.feed(score)) {
+                    moveFocus(af);
+                } else {
+                    finishFocus(af);
+                }
+            });
+        });
+    }
+
+    // オートフォーカスの後始末. 答えが出たらその fd, 出なければ始める前の fd でプレビューを続ける
+    private void finishFocus(final AutoFocus af) {
+        final AutoFocusListener listener = focusListener;
+        final Integer best = (!focusCancelled && af.isDone()) ? af.best() : null;
+        focusing = null;
+        focusListener = null;
+        focusGrabbing = false;
+        focusTag++;
+        try {
+            if (capSession != null && capRequestBuilder != null) {
+                capRequestBuilder.setTag(null);
+                if (best != null) {
+                    capRequestBuilder.set(CaptureRequest.LENS_FOCUS_DISTANCE, best / 100.0f);
+                } else if (focusStartFd != null) {
+                    capRequestBuilder.set(CaptureRequest.LENS_FOCUS_DISTANCE, focusStartFd);
+                }
+                capSession.setRepeatingRequest(capRequestBuilder.build(), null, backgroundHandler);
+            }
+        } catch (CameraAccessException | IllegalStateException e) {
+            e.printStackTrace();
+        }
+        activity.runOnUiThread(() -> {
+            if (listener != null) {
+                listener.onAutoFocusFinished(best);
+            }
+        });
+    }
+
+    // 試し撮りの後始末。止まっているプレビューを再開し, 結果を表示してボタンを戻す
+    private void finishSaturationCheck(final SaturationChecker.Result result) {
+        checkOnly = false;
+        try {
+            if (capSession != null) {
+                capSession.setRepeatingRequest(capRequestBuilder.build(), null, backgroundHandler);
+            }
+        } catch (CameraAccessException | IllegalStateException e) {
+            e.printStackTrace();
+        }
+        indicator.post(new Runnable() {
+            @Override
+            public void run() {
+                if (result == null) {
+                    setStatus(StatusType.ERROR, activity.getString(R.string.error_saturation_check_failed),
+                            captureStatusIcon, indicator);
+                } else {
+                    setStatus(result.anySaturated() ? StatusType.ERROR : StatusType.SUCCESS,
+                            saturationMessage(result), captureStatusIcon, indicator);
+                }
+                enableButton(R.id.cap);
+                enableButton(R.id.sat_check);
+            }
+        });
+    }
+
+    private final CameraCaptureSession.CaptureCallback checkCallback = new CameraCaptureSession.CaptureCallback() {
+        @Override
+        public void onCaptureFailed(@NonNull CameraCaptureSession session, @NonNull CaptureRequest request,
+                @NonNull CaptureFailure failure) {
+            if (checkOnly) {
+                if (metering != null) {
+                    finishMetering(null);
+                } else {
+                    finishSaturationCheck(null);
+                }
+            }
+        }
+    };
+
+    // 一次光領域の白飛びを調べる。調べられなければ null
+    private SaturationChecker.Result analyzeSaturation(Image img) {
+        if (img == null || whiteLevel <= 0) {
+            return null;
+        }
+        try {
+            Image.Plane plane = img.getPlanes()[0];
+            return SaturationChecker.analyze(plane.getBuffer(), plane.getRowStride(), img.getWidth(),
+                    img.getHeight(), whiteLevel, cfa);
+        } catch (RuntimeException e) {
+            // チェックの失敗で撮影そのものを止めない
+            e.printStackTrace();
+            return null;
+        }
+    }
+
+    private String saturationMessage(SaturationChecker.Result result) {
+        String message = activity.getString(R.string.saturation_peaks,
+                result.peakPercent(SaturationChecker.R),
+                result.peakPercent(SaturationChecker.G),
+                result.peakPercent(SaturationChecker.B));
+        if (!result.anySaturated()) {
+            return message + "\n" + activity.getString(R.string.saturation_ok);
+        }
+        String[] names = { "R", "G", "B" };
+        StringBuilder channels = new StringBuilder();
+        for (int ch = 0; ch < names.length; ch++) {
+            if (result.isSaturated(ch)) {
+                if (channels.length() > 0) {
+                    channels.append(", ");
+                }
+                channels.append(names[ch]);
+            }
+        }
+        return message + "\n" + activity.getString(R.string.saturation_warning, channels.toString());
+    }
+
+    // capture sequence 中に白飛びしたフレームがあれば, その枚数を status に書き足す
+    private String withSaturationWarning(String message) {
+        if (saturatedFrames > 0) {
+            message += "\n" + activity.getString(R.string.saturation_frames_warning, saturatedFrames, currentCount);
+        }
+        return message;
+    }
+
+    private void enableButton(int id) {
+        Button button = activity.findViewById(id);
+        if (button != null) {
+            button.setAlpha(1.0f);
+            button.setEnabled(true);
+        }
+    }
+
     // ステータス用の enum
     public enum StatusType {
         SUCCESS,
@@ -582,16 +1165,40 @@ public void startCaptureSession(long expo, int iso, float fd, int qty, String na
         }
     }
 
-    private TotalCaptureResult lastCapResult;
+    // RAW 画像とそのキャプチャ結果(メタデータ)は別々のコールバックで, 順不同に届く.
+    // SENSOR_TIMESTAMP が一致する組がそろってから処理する (どちらも backgroundHandler 上で呼ばれる)
+    private Image pendingImage;
+    private TotalCaptureResult pendingResult;
+    private static final int MAX_CONSECUTIVE_FAILURES = 3;
+    private int consecutiveFailures = 0;
 
     private final CameraCaptureSession.CaptureCallback capCallback = new CameraCaptureSession.CaptureCallback() {
         @Override
         public void onCaptureCompleted(@NonNull CameraCaptureSession session, @NonNull CaptureRequest request,
                 @NonNull TotalCaptureResult result) {
             super.onCaptureCompleted(session, request, result);
+            synchronized (Cam.this) {
+                pendingResult = result;
+            }
+            processCapturedFrame();
+        }
 
-            lastCapResult = result;
-
+        @Override
+        public void onCaptureFailed(@NonNull CameraCaptureSession session, @NonNull CaptureRequest request,
+                @NonNull CaptureFailure failure) {
+            super.onCaptureFailed(session, request, failure);
+            Log.d("a", "capture failed: " + failure.getReason());
+            synchronized (Cam.this) {
+                if (pendingImage != null) {
+                    pendingImage.close();
+                    pendingImage = null;
+                }
+                pendingResult = null;
+            }
+            // 同じ番号をもう一度撮る
+            if (backgroundHandler != null) {
+                backgroundHandler.postDelayed(() -> capture(), 1000);
+            }
         }
     };
     private final ImageReader.OnImageAvailableListener onRawImageAvailableListener = new ImageReader.OnImageAvailableListener() {
@@ -599,55 +1206,118 @@ public void startCaptureSession(long expo, int iso, float fd, int qty, String na
         public void onImageAvailable(ImageReader reader) { // ?キャプチャ？
             Log.v("a", "img available");
             if (burstActive) {
+                // 連射中は専用処理へ (1 枚ずつ保存する)
                 onBurstImageAvailable(reader);
                 return;
             }
-            Image img = null;
-
-            img = reader.acquireNextImage();
-
-            if (lastCapResult != null) {
-                Log.d("a", "end capture No." + currentCount);
-                // left vol. right vol. priority loop speed
-                soundPool.play(shatterSound, 1.0f, 1.0f, 0, 0, 1);
-
-                saveDNG(img, lastCapResult);
-                Image.Plane plane = img.getPlanes()[0];
-                ByteBuffer buff = plane.getBuffer();
-
-                // accumulate with OpenCVc++
-                Log.d("a", accumulateImg(buff, plane.getRowStride(), buff.remaining()));
-                currentCount++;
-
-                indicator.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        String message = String.format("Capturing…\n%s, \n%d ms, %d, %f\n%d/%d done", sequenceName,
-                                expo, iso, fd, currentCount, sequenceLength);
-                        setStatus(StatusType.LOADING, message, captureStatusIcon, indicator);
-                    }
-                });
-
+            Image img = reader.acquireNextImage();
+            if (checkOnly) {
+                // 白飛びチェック用の試し撮り (保存もスタックもしない)
+                SaturationChecker.Result result = analyzeSaturation(img);
                 if (img != null) {
                     img.close();
                 }
-
-                backgroundHandler.postDelayed(() -> capture(), 1000);
-
-            } else {
-                Log.d("a", "img is null");
-                indicator.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        String message = "obtained NULL IMAGE. Please try again.";
-                        setStatus(StatusType.ERROR, message, captureStatusIcon, indicator);
-                        capture();
-                    }
-                });
+                if (metering != null) {
+                    // 自動露出の試し撮り
+                    onMeteringImage(result);
+                } else {
+                    finishSaturationCheck(result);
+                }
+                return;
             }
-
+            if (img == null) {
+                return;
+            }
+            if (!isCapturing) {
+                img.close();
+                return;
+            }
+            synchronized (Cam.this) {
+                if (pendingImage != null) {
+                    pendingImage.close();
+                }
+                pendingImage = img;
+            }
+            processCapturedFrame();
         }
     };
+
+    private void processCapturedFrame() {
+        Image img;
+        TotalCaptureResult result;
+        synchronized (this) {
+            if (pendingImage == null || pendingResult == null) {
+                return;
+            }
+            Long resultTimestamp = pendingResult.get(CaptureResult.SENSOR_TIMESTAMP);
+            if (resultTimestamp != null && resultTimestamp != pendingImage.getTimestamp()) {
+                // 組にならないので古い方を捨てて, 新しい方の相方を待つ
+                if (resultTimestamp < pendingImage.getTimestamp()) {
+                    pendingResult = null;
+                } else {
+                    pendingImage.close();
+                    pendingImage = null;
+                }
+                return;
+            }
+            img = pendingImage;
+            result = pendingResult;
+            pendingImage = null;
+            pendingResult = null;
+        }
+
+        String accumulateError;
+        boolean saturated = false;
+        try {
+            Log.d("a", "end capture No." + currentCount);
+            // left vol. right vol. priority loop speed
+            soundPool.play(shatterSound, 1.0f, 1.0f, 0, 0, 1);
+
+            saveDNG(img, result);
+            SaturationChecker.Result saturation = analyzeSaturation(img);
+            saturated = saturation != null && saturation.anySaturated();
+            Image.Plane plane = img.getPlanes()[0];
+            ByteBuffer buff = plane.getBuffer();
+
+            // accumulate with OpenCVc++
+            accumulateError = accumulateImg(buff, plane.getRowStride(), buff.remaining());
+        } catch (RuntimeException e) {
+            e.printStackTrace();
+            accumulateError = String.valueOf(e.getMessage());
+        } finally {
+            img.close();
+        }
+
+        if (!accumulateError.isEmpty()) {
+            // 積算できなかったフレームは枚数に数えず撮り直す. 続けて失敗するなら諦める
+            Log.e("a", "accumulate failed: " + accumulateError);
+            consecutiveFailures++;
+            if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+                isCapturing = false;
+                postError("画像の積算に失敗しました: " + accumulateError);
+                return;
+            }
+        } else {
+            consecutiveFailures = 0;
+            currentCount++;
+            if (saturated) {
+                saturatedFrames++;
+            }
+        }
+
+        indicator.post(new Runnable() {
+            @Override
+            public void run() {
+                String message = withSaturationWarning(activity.getString(R.string.status_capturing, sequenceName,
+                        expo, iso, fd, currentCount, sequenceLength));
+                setStatus(StatusType.LOADING, message, captureStatusIcon, indicator);
+            }
+        });
+
+        if (backgroundHandler != null) {
+            backgroundHandler.postDelayed(() -> capture(), 1000);
+        }
+    }
 
     // ===================== 連射撮影 (黒点推定用) =====================
     // シーケンス撮影 (重ねて 1 枚にする) とは別のモード。1 枚ずつ imgs/<name>_001/ ... に保存し、
@@ -1088,6 +1758,7 @@ public void startCaptureSession(long expo, int iso, float fd, int qty, String na
         }
     }
 
+
     private void saveDNG(Image img, TotalCaptureResult result) {
         ContentValues values = new ContentValues();
         ContentResolver resolver = activity.getContentResolver();
@@ -1101,19 +1772,19 @@ public void startCaptureSession(long expo, int iso, float fd, int qty, String na
         // String selection = MediaStore.MediaColumns.DISPLAY_NAME + "=?";
         // String[] selectionArgs = new String[]{ currentCount + ".dng" };
 
-        //// search whether same file exsists.
+        //// search whether same file exists.
         // try(Cursor c = resolver.query(collection,new
         //// String[]{MediaStore.MediaColumns._ID},selection,selectionArgs,null)){
         // if(c != null && c.moveToFirst()){
         // long id = c.getLong(c.getColumnIndexOrThrow(MediaStore.MediaColumns._ID));
-        // // exsists
+        // // exists
         // uri = ContentUris.withAppendedId(collection, id);
         // }
         // }
         //
 
         // if(uri == null){
-        // // does not exsists
+        // // does not exist
         // ContentValues values = new ContentValues();
         // values.put(MediaStore.MediaColumns.DISPLAY_NAME, currentCount + ".dng");
         // values.put(MediaStore.MediaColumns.MIME_TYPE, "image/x-adobe-dng");
@@ -1175,6 +1846,7 @@ public void startCaptureSession(long expo, int iso, float fd, int qty, String na
     private final CameraDevice.StateCallback stateCallback = new CameraDevice.StateCallback() {
         @Override
         public void onOpened(@NonNull CameraDevice cam) {
+            isOpening = false;
             camDev = cam;
             if (doPreview) {
                 createCamPreviewSession();
@@ -1184,12 +1856,23 @@ public void startCaptureSession(long expo, int iso, float fd, int qty, String na
 
         @Override
         public void onDisconnected(@NonNull CameraDevice cam) {
+            isOpening = false;
             cam.close();
+            if (camDev == cam) {
+                camDev = null;
+                capSession = null;
+            }
         }
 
         @Override
         public void onError(@NonNull CameraDevice cam, int error) {
+            isOpening = false;
             cam.close();
+            if (camDev == cam) {
+                camDev = null;
+                capSession = null;
+            }
+            postError("カメラでエラーが発生しました (" + error + ")");
         }
     };
     private final TextureView.SurfaceTextureListener textureListener = new TextureView.SurfaceTextureListener() {
@@ -1202,7 +1885,7 @@ public void startCaptureSession(long expo, int iso, float fd, int qty, String na
                 // max resolution
                 surface.setDefaultBufferSize(maxW, maxH);
                 Log.d("a", String.format("%d,%d", maxW, maxH));
-                transformTextures(0);
+                transformTextures(zoomMode);
             }
         }
 
@@ -1223,6 +1906,9 @@ public void startCaptureSession(long expo, int iso, float fd, int qty, String na
     };
 
     public void startBackgroundThread() {
+        if (backgroundThread != null) {
+            return;
+        }
         backgroundThread = new HandlerThread("Camerabackground");
         backgroundThread.start();
         backgroundHandler = new Handler(backgroundThread.getLooper());
@@ -1253,8 +1939,9 @@ public void startCaptureSession(long expo, int iso, float fd, int qty, String na
         if (zoom == 2) {
             s = 4f;
         }
-        float ratio1 = 3.79668f;
-        float ratio2 = 1.05125f;
+        // プレビューの台形補正 (筐体の中のカメラの向きで決まるので端末ごとに違う)
+        float ratio1 = (float) profile.keystone();
+        float ratio2 = (float) profile.stretch();
         float ratio3 = 0.86667f;
         float w = tv1.getWidth();
         float h = tv1.getHeight();
@@ -1325,5 +2012,5 @@ public void startCaptureSession(long expo, int iso, float fd, int qty, String na
     public native String accumulateImg(ByteBuffer buff, int rowStride, int bufferSize);
 
     // public native byte[] processImg(String filepath);
-    public native String saveImg(int fdTiff, int fdPng);
+    public native String saveImg(int fdTiff, int fdPng, int cfa);
 }
