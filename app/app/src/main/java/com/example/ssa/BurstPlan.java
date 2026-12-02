@@ -82,12 +82,14 @@ public final class BurstPlan {
     }
 
     /**
-     * metadata.csv の 1 行目。既存のシーケンス撮影と同じ形
-     * "名前, 時刻,  ISO n, fd f, e msec * 枚数 " で、名前に連番、時刻にこのフレームの露光開始時刻、枚数は 1。
+     * metadata.csv の 1 行目。シーケンス撮影と同じ形
+     * "名前, 時刻,  ISO n, fd f, e msec * 枚数 , cfa X, device Y" で、名前に連番、時刻にこのフレームの露光開始時刻、枚数は 1。
      */
-    public static String metadataLine(String frameName, Instant exposureStart, int iso, float fd, long exposureNs) {
-        return String.format(Locale.ROOT, "%s, %s,  ISO %d, fd %f, %s msec * %d ", frameName,
-                exposureStart.truncatedTo(ChronoUnit.MILLIS).toString(), iso, fd, exposureMs(exposureNs), 1);
+    public static String metadataLine(String frameName, Instant exposureStart, int iso, float fd, long exposureNs,
+            String cfaName, String device) {
+        return String.format(Locale.US, "%s, %s,  ISO %d, fd %f, %s msec * %d , cfa %s, device %s", frameName,
+                exposureStart.truncatedTo(ChronoUnit.MILLIS).toString(), iso, fd, exposureMs(exposureNs), 1, cfaName,
+                device);
     }
 
     /** センサーのタイムスタンプ (ns) を、t=0 (開始ボタン) からの経過秒にする */
