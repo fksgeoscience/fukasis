@@ -33,9 +33,10 @@ public class BurstPlanTest {
     @Test
     public void metadataLineKeepsExistingFormat() {
         Instant t = Instant.parse("2026-11-29T03:00:01.234567Z");
-        String line = BurstPlan.metadataLine("sun_012", t, 100, -1.7f, 2_000_000L);
-        // 既存: String.format("%s, %s,  ISO %d, fd %f, %d msec * %d ", ...)
-        assertEquals("sun_012, 2026-11-29T03:00:01.234Z,  ISO 100, fd -1.700000, 2 msec * 1 ", line);
+        String line = BurstPlan.metadataLine("sun_012", t, 100, -1.7f, 2_000_000L, "GBRG", "Pixel 8");
+        // シーケンス撮影: "%s, %s,  ISO %d, fd %f, %d msec * %d , cfa %s, device %s"
+        assertEquals("sun_012, 2026-11-29T03:00:01.234Z,  ISO 100, fd -1.700000, 2 msec * 1 , cfa GBRG, device Pixel 8",
+                line);
     }
 
     @Test

@@ -1649,7 +1649,9 @@ public class Cam {
                 ParcelFileDescriptor pfdJpg = resolver.openFileDescriptor(uriJpg, "wt")) {
             if (pfdTiff == null || pfdJpg == null)
                 throw new IOException("could not open stacked.tif / stacked.jpg");
-            Log.d("a_saveImg", saveImg(pfdTiff.getFd(), pfdJpg.getFd()));
+            String imgError = saveImg(pfdTiff.getFd(), pfdJpg.getFd(), cfa);
+            if (!imgError.isEmpty())
+                throw new IOException(imgError);
         }
 
         // metadata.csv の 1 行目 (CSV 化で 1 行目にそのまま写される)
@@ -1658,7 +1660,8 @@ public class Cam {
         if (uriCsv == null)
             throw new IOException("could not create metadata.csv");
         try (OutputStream output = resolver.openOutputStream(uriCsv, "wt")) {
-            output.write(BurstPlan.metadataLine(name, start, burstIso, burstFd, burstExpoNs).getBytes("UTF-8"));
+            output.write(BurstPlan.metadataLine(name, start, burstIso, burstFd, burstExpoNs,
+                    DeviceProfile.cfaName(cfa), Build.MODEL).getBytes("UTF-8"));
         }
 
         writeBurstLog(BurstPlan.logRow(index, name, start, tStart, dtPrev, expoA, isoA, fdA, same, ts));
