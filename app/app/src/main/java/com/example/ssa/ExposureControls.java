@@ -371,9 +371,18 @@ public class ExposureControls {
         ignoreSwitch = false;
     }
 
+    // 連射中など, 外部から露出入力をまとめて止めるためのフラグ
+    private boolean inputBlocked = false;
+
+    // 撮影条件を固定したい間 (連射中など) に, 露出を変える入力をまとめて止める
+    public void setInputBlocked(boolean blocked) {
+        inputBlocked = blocked;
+        updateEnabled();
+    }
+
     // 自動露出がオン, またはロック中は手で動かせない
     private void updateEnabled() {
-        boolean manual = !auto && !locked;
+        boolean manual = !auto && !locked && !inputBlocked;
         ruler.setEnabled(manual);
         dialPad.setEnabled(manual);
         dialPad.setAlpha(manual ? 1.0f : 0.5f);
@@ -381,6 +390,6 @@ public class ExposureControls {
         twice.setEnabled(manual);
         text.setEnabled(manual);
         // 自動露出をやめた後, 今撮っている 1 枚が終わるまではオンに戻せない
-        autoSwitch.setEnabled(!locked && !(metering && !auto));
+        autoSwitch.setEnabled(!locked && !inputBlocked && !(metering && !auto));
     }
 }

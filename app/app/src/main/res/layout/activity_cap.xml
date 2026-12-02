@@ -342,6 +342,39 @@
 
             </LinearLayout>
 
+            <!-- 連射 (黒点用): 1 枚ずつ別に保存し、スタックしない。枚数は capture quantity を使う -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal"
+                android:gravity="center_vertical">
+
+                <TextView
+                    android:id="@+id/burstIntervalLabel"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="0.4"
+                    android:text="burst interval (s)" />
+
+                <EditText
+                    android:id="@+id/burstIntervalText"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="0.3"
+                    android:ems="4"
+                    android:inputType="numberDecimal"
+                    android:text="1" />
+
+                <Switch
+                    android:id="@+id/burstDngSwitch"
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="0.3"
+                    android:checked="false"
+                    android:text="DNG" />
+
+            </LinearLayout>
+
 
             <Space
                 android:layout_width="match_parent"
@@ -360,6 +393,13 @@
                     android:layout_height="wrap_content"
                     android:layout_weight="1"
                     android:text="@string/capture" />
+
+                <Button
+                    android:id="@+id/burstBtn"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="8dp"
+                    android:text="BURST" />
 
                 <androidx.appcompat.widget.AppCompatImageView
                     android:id="@+id/capture_status_icon"
